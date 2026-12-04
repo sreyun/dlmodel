@@ -74,6 +74,17 @@ class _GidTrackingAria2:
         self._gids.append(gid)
         return gid
 
+    async def tell_status(self, gid: str) -> dict:
+        status = await self._client.tell_status(gid)
+        # A finished gid needs no force-remove on pause/cancel/stop: keeping every
+        # gid of a 2,000-file repo made each pause send 2,000 sequential RPCs.
+        if status.get("status") in ("complete", "error", "removed"):
+            try:
+                self._gids.remove(gid)
+            except ValueError:
+                pass
+        return status
+
     def __getattr__(self, name):
         return getattr(self._client, name)
 
@@ -85,6 +96,15 @@ def _validate_pair(source: str, target: str) -> None:
         raise ValueError("vLLM 目标不支持 Ollama 下载源，请改用 Hugging Face / ModelScope")
 
 
+def _ollama_message(model_root: str) -> str:
+    # Ollama stores models itself; MODEL_ROOT/ollama is only where the bundled
+    # compose profile mounts it. An external OLLAMA_BASE_URL keeps its own store.
+    return (
+        "Ollama 拉取；模型由 Ollama 服务自行保存"
+        f"（使用 compose --profile ollama 时位于 {ollama_root(model_root)}）"
+    )
+
+
 class DownloadQueue:
     def __init__(self, concurrency: int | None = None) -> None:
         settings = get_settings()
@@ -94,6 +114,15 @@ class DownloadQueue:
         )
         self._pending: asyncio.Queue[str] = asyncio.Queue()
         self._workers: list[asyncio.Task] = []
+        self._worker_ids: dict[asyncio.Task, int] = {}
+        # Task ids a worker has claimed and not yet finished with (including its
+        # wind-down after a pause/cancel). A new run of the same id must wait for
+        # it: the old worker's finish CAS keys on status alone and would otherwise
+        # overwrite (and release the bookkeeping of) the new run.
+        self._live_runs: dict[str, int] = {}  # task_id -> claiming worker id
+        # Serialises "is there an active task for this model?" + insert, so two
+        # concurrent POSTs (a double click) cannot both pass the check.
+        self._enqueue_lock = asyncio.Lock()
         self._cancel_flags: dict[str, asyncio.Event] = {}
         self._pause_flags: dict[str, asyncio.Event] = {}
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
@@ -151,19 +180,29 @@ class DownloadQueue:
             )
         return len(rows)
 
+    def _live_slots(self) -> set[int]:
+        return {self._worker_ids[w] for w in self._workers if not w.done()}
+
     def _spawn_worker(self) -> None:
-        # Slot index == current worker count so a down-then-up resize reuses ids
-        # instead of letting them grow past concurrency (which made new workers
-        # immediately hit the ``worker_id >= concurrency`` exit and die).
-        worker_id = len(self._workers)
-        self._workers.append(asyncio.create_task(self._worker(worker_id)))
+        # Take the lowest free slot below concurrency. Counting workers instead
+        # (len(...)) let a down-then-up resize keep a busy worker whose id is
+        # >= concurrency as "one of ours", which then exited after its download
+        # and left the queue running short until the next resize.
+        used = self._live_slots()
+        worker_id = next(i for i in range(len(used) + 1) if i not in used)
+        task = asyncio.create_task(self._worker(worker_id))
+        self._worker_ids[task] = worker_id
+        self._workers.append(task)
 
     async def resize(self, concurrency: int) -> None:
         concurrency = max(1, int(concurrency))
         previous = self.concurrency
         self.concurrency = concurrency
         self._workers = [w for w in self._workers if not w.done()]
-        while self._started and len(self._workers) < concurrency:
+        self._worker_ids = {w: self._worker_ids[w] for w in self._workers}
+        while self._started and (
+            sum(1 for i in self._live_slots() if i < concurrency) < concurrency
+        ):
             self._spawn_worker()
         if previous != concurrency:
             logger.info("download concurrency resized %s -> %s", previous, concurrency)
@@ -205,6 +244,7 @@ class DownloadQueue:
             if self._workers:
                 await asyncio.gather(*self._workers, return_exceptions=True)
             self._workers = []
+            self._worker_ids = {}
             self._cancel_flags.clear()
             self._pause_flags.clear()
             self._task_gids.clear()
@@ -223,13 +263,17 @@ class DownloadQueue:
             self._stopping = False
 
     async def enqueue(self, payload: DownloadCreate) -> str:
-        settings = get_settings()
         _validate_pair(payload.source, payload.target)
         if payload.target == "ollama":
             validate_ollama_ref(payload.name)
         else:
             parse_model_name(payload.name)
 
+        async with self._enqueue_lock:
+            return await self._enqueue_locked(payload)
+
+    async def _enqueue_locked(self, payload: DownloadCreate) -> str:
+        settings = get_settings()
         active = await find_active_task(payload.name, payload.target)
         if active is not None:
             raise ValueError(
@@ -241,7 +285,7 @@ class DownloadQueue:
             message = "已加入队列，等待调度…"
         else:
             dest_path = ""
-            message = f"Ollama 拉取；模型保存在 {ollama_root(settings.model_root)}"
+            message = _ollama_message(settings.model_root)
 
         task_id = await insert_task(
             {
@@ -365,6 +409,23 @@ class DownloadQueue:
             return
         raise ValueError("目标目录仍有未结束的下载，请稍后再试")
 
+    async def _await_previous_run(self, task_id: str) -> None:
+        """Wait (≤ ~5s) for the worker of this task's previous run to wind down."""
+        for _ in range(50):
+            if task_id not in self._live_runs:
+                return
+            await asyncio.sleep(0.1)
+        raise ValueError("上一轮下载仍在收尾，请稍后再试")
+
+    async def _reject_active_sibling(self, row: dict) -> None:
+        """Retry/resume must not start a second download of a model that another
+        active task (e.g. one created after this one failed) already covers."""
+        active = await find_active_task(row["name"], row["target"])
+        if active is not None and active["id"] != row["id"]:
+            raise ValueError(
+                f"已有同名进行中的任务（{active['id'][:8]}…），请等待其完成或先取消"
+            )
+
     async def pause(self, task_id: str) -> None:
         row = await get_task(task_id)
         if row is None:
@@ -402,19 +463,25 @@ class DownloadQueue:
             raise ValueError(
                 f"无法恢复处于「{_STATUS_ZH.get(row['status'], row['status'])}」状态的任务"
             )
+        await self._reject_active_sibling(row)
+        await self._await_previous_run(task_id)
         # Only a detached ModelScope thread (or another live task) blocks a
         # resume; the just-paused worker's own claim is awaited out here instead
         # of surfacing as a misleading 409.
         await self._ensure_dest_free(row.get("dest_path") or "", task_id)
         # CAS paused -> queued; progress_bytes is preserved so downloaders resume
-        # in place (aria2 continue / HTTP Range / SDK temp dirs).
-        changed = await update_task_if_in(
-            task_id,
-            ("paused",),
-            status="queued",
-            speed_bps=None,
-            message=_RESUME_MSG,
-        )
+        # in place (aria2 continue / HTTP Range / SDK temp dirs). Re-check the
+        # sibling under the create lock: the waits above can take seconds, during
+        # which a new task for the same model may have been created.
+        async with self._enqueue_lock:
+            await self._reject_active_sibling(row)
+            changed = await update_task_if_in(
+                task_id,
+                ("paused",),
+                status="queued",
+                speed_bps=None,
+                message=_RESUME_MSG,
+            )
         if not changed:
             raise ValueError("任务状态已变化，请刷新后重试")
         # Clear stale pause/cancel flags and gid bookkeeping before requeueing.
@@ -432,16 +499,20 @@ class DownloadQueue:
         message = "已重新加入队列…"
         if row["target"] == "ollama":
             settings = get_settings()
-            message = f"Ollama 拉取；模型保存在 {ollama_root(settings.model_root)}"
+            message = _ollama_message(settings.model_root)
+        await self._reject_active_sibling(row)
+        await self._await_previous_run(task_id)
         await self._ensure_dest_free(row.get("dest_path") or "", task_id)
-        claimed = await claim_task_for_retry(
-            task_id,
-            status="queued",
-            progress_bytes=0,
-            total_bytes=None,
-            speed_bps=None,
-            message=message,
-        )
+        async with self._enqueue_lock:  # see resume(): close the check/claim gap
+            await self._reject_active_sibling(row)
+            claimed = await claim_task_for_retry(
+                task_id,
+                status="queued",
+                progress_bytes=0,
+                total_bytes=None,
+                speed_bps=None,
+                message=message,
+            )
         if not claimed:
             return
         self._cancel_flags[task_id] = asyncio.Event()
@@ -479,7 +550,7 @@ class DownloadQueue:
             except asyncio.TimeoutError:
                 continue
             try:
-                await self._process(task_id)
+                await self._process(task_id, worker_id)
             except asyncio.CancelledError:
                 if self._stopping:
                     try:
@@ -528,9 +599,13 @@ class DownloadQueue:
                 except Exception:
                     logger.exception("failure finish failed id=%s", task_id[:8])
             finally:
+                # Only the worker that claimed the run clears it: a stale duplicate
+                # entry that failed to claim must not unmark another worker's run.
+                if self._live_runs.get(task_id) == worker_id:
+                    self._live_runs.pop(task_id, None)
                 self._pending.task_done()
 
-    async def _process(self, task_id: str) -> None:
+    async def _process(self, task_id: str, worker_id: int = -1) -> None:
         row = await get_task(task_id)
         if row is None:
             return
@@ -550,11 +625,15 @@ class DownloadQueue:
             )
             return
 
-        claimed = await update_active_task(
-            task_id, status="running", message="正在准备下载…"
+        # queued -> running only: a stale duplicate _pending entry (left by a
+        # pause+resume or cancel+retry while the task was still queued) must not
+        # claim a row another worker is already running.
+        claimed = await update_task_if_in(
+            task_id, ("queued",), status="running", message="正在准备下载…"
         )
         if not claimed:
             return
+        self._live_runs[task_id] = worker_id
         row = await get_task(task_id)
         await self._publish(task_id)
         logger.info(

@@ -18,7 +18,8 @@ def parse_model_name(name: str) -> tuple[str, str]:
     parts = [part for part in cleaned.replace("\\", "/").split("/") if part]
     if not parts:
         raise ValueError("模型名称无效")
-    if ".." in parts:
+    # "." collapses away in pathlib: "org/." would map to the whole org directory.
+    if ".." in parts or "." in parts:
         raise ValueError("拒绝路径穿越")
     if any(Path(part).is_absolute() for part in parts):
         raise ValueError("拒绝路径穿越")

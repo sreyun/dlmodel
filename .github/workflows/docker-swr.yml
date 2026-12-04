@@ -43,6 +43,10 @@ jobs:
       - name: Resolve image tags
         id: meta
         shell: bash
+        env:
+          # Passed via env, never interpolated into the script: a crafted
+          # workflow_dispatch input must not become shell code.
+          TAG_INPUT: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           NS="${{ vars.HW_SWR_NAMESPACE }}"
@@ -53,8 +57,11 @@ jobs:
             NS="sreyun"
           fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-            TAG="${TAG:-latest}"
+            TAG="${TAG_INPUT:-latest}"
+            if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
+              echo "::error::invalid image tag: $TAG" >&2
+              exit 1
+            fi
           else
             TAG="${GITHUB_REF_NAME}"
           fi

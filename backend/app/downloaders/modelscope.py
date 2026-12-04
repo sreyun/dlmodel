@@ -129,7 +129,7 @@ async def _download_modelscope_once(
         # This initial report can raise DownloadCancelled/DownloadPaused (the
         # user paused before the thread existed): nothing to detach, release
         # immediately — the historical leak this guards against.
-        await report(_dir_size_bytes(dest), None)
+        await report(await asyncio.to_thread(_dir_size_bytes, dest), None)
 
         def _download() -> str:
             return snapshot_download(
@@ -140,7 +140,7 @@ async def _download_modelscope_once(
             )
 
         download_task = asyncio.create_task(asyncio.to_thread(_download))
-        last_size = _dir_size_bytes(dest)
+        last_size = await asyncio.to_thread(_dir_size_bytes, dest)
         last_ts = time.monotonic()
         last_log_ts = last_ts
         scan_delay = 0.8
@@ -148,7 +148,9 @@ async def _download_modelscope_once(
         while not download_task.done():
             await asyncio.sleep(scan_delay)
             started = time.monotonic()
-            size = _dir_size_bytes(dest)
+            # Walk in a thread: on a huge repo or NFS the scan takes seconds and
+            # would freeze the API and every other worker's progress meanwhile.
+            size = await asyncio.to_thread(_dir_size_bytes, dest)
             # A 200 GB repo is tens of thousands of files and the SDK gives no
             # callback, so walking the tree *is* the progress source. When the
             # walk costs real time, stretch the interval instead of burning the
@@ -188,7 +190,7 @@ async def _download_modelscope_once(
             on_detached(False)
         raise
 
-    final_size = _dir_size_bytes(dest)
+    final_size = await asyncio.to_thread(_dir_size_bytes, dest)
     await report(final_size, 0.0)
     await on_log(f"ModelScope 下载完成：{result}")
 

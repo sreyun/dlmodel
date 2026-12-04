@@ -1,14 +1,30 @@
 # Production stack (default). Usage:
-#   cp .env.example .env   # set a strong ADMIN_TOKEN
+#   cp .env.example .env   # set ADMIN_USERNAME / a strong ADMIN_PASSWORD
 #   docker login swr.cn-east-3.myhuaweicloud.com
 #   docker compose up -d
 #
 # Override image: DLMODEL_IMAGE=.../dlmodel:vX.Y.Z in .env (pin for rollback).
 # Local development (build from source, bind localhost):
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+#
+# Directories — host side (where files really live) vs container side:
+#   HOST_MODEL_ROOT (./data/models) -> MODEL_ROOT (/models)  model weights, shared by
+#                                                           web + aria2 (+ vllm/ollama)
+#   HOST_DATA_DIR   (./data/app)    -> DATA_DIR (/data)      SQLite tasks + settings
+#   HOST_ARIA2_DIR  (./data/aria2)  -> /config               aria2 config / session
+# To store models elsewhere change HOST_MODEL_ROOT, not MODEL_ROOT. MODEL_ROOT only
+# names the in-container mount point (web and aria2 both mount there, because aria2
+# is handed web's paths); putting a host path into it does NOT move the files.
+#
+# Verify after `up -d`:
+#   docker compose ps                       # web should become "healthy"
+#   curl -fsS http://127.0.0.1:8080/api/health
+#   docker compose logs web | grep -i warning   # MODEL_ROOT / secret warnings
 
 x-web-env: &web-env
   MODEL_ROOT: ${MODEL_ROOT:-/models}
+  # Informational: lets web log / warn where models really land on the host.
+  HOST_MODEL_ROOT: ${HOST_MODEL_ROOT:-./data/models}
   DATA_DIR: ${DATA_DIR:-/data}
   HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
   HF_TOKEN: ${HF_TOKEN:-}
@@ -20,7 +36,12 @@ x-web-env: &web-env
   DOWNLOAD_RETRIES: ${DOWNLOAD_RETRIES:-3}
   OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
   VLLM_BASE_URL: ${VLLM_BASE_URL:-http://vllm:8000}
-  ADMIN_TOKEN: ${ADMIN_TOKEN:-changeme}
+  # Web UI login. ADMIN_TOKEN is optional (scripts / API Bearer token; also the
+  # login password when ADMIN_PASSWORD is unset, for older deployments).
+  ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+  SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-168}
+  ADMIN_TOKEN: ${ADMIN_TOKEN:-}
   ALLOW_INSECURE_ADMIN: ${ALLOW_INSECURE_ADMIN:-0}
 
 x-json-log: &json-log
@@ -41,8 +62,11 @@ services:
       - path: .env
         required: false
     volumes:
-      - ${HOST_MODEL_ROOT:-./data/models}:/models
-      - ${HOST_DATA_DIR:-./data/app}:/data
+      # Container path follows MODEL_ROOT and must match the aria2 mount below:
+      # aria2 is handed this container's paths, so a mismatch makes it write into
+      # its own filesystem instead of the host model directory.
+      - ${HOST_MODEL_ROOT:-./data/models}:${MODEL_ROOT:-/models}
+      - ${HOST_DATA_DIR:-./data/app}:${DATA_DIR:-/data}
     depends_on:
       aria2:
         condition: service_started
@@ -77,7 +101,8 @@ services:
       PUID: ${ARIA2_PUID:-0}
       PGID: ${ARIA2_PGID:-0}
     volumes:
-      - ${HOST_MODEL_ROOT:-./data/models}:/models
+      # Same container path as web (see above) — do not hardcode /models here.
+      - ${HOST_MODEL_ROOT:-./data/models}:${MODEL_ROOT:-/models}
       - ${HOST_ARIA2_DIR:-./data/aria2}:/config
     networks: [dlmodel]
     restart: unless-stopped
@@ -106,11 +131,12 @@ services:
     environment:
       HUGGING_FACE_HUB_TOKEN: ${HF_TOKEN:-}
     volumes:
-      - ${HOST_MODEL_ROOT:-./data/models}/hf:/models/hf
+      # Same path as web, so UI-generated `--model` paths resolve here too.
+      - ${HOST_MODEL_ROOT:-./data/models}/hf:${MODEL_ROOT:-/models}/hf
     command:
       [
         "--model",
-        "${VLLM_MODEL:-/models/hf}",
+        "${VLLM_MODEL:-${MODEL_ROOT:-/models}/hf}",
         "--host",
         "0.0.0.0",
         "--port",

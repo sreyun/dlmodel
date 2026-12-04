@@ -1,7 +1,7 @@
 :root {
   --ink: #0f1c24;
   --ink-soft: #3a4f5c;
-  --muted: #6b7f8c;
+  --muted: #56697a; /* ≥4.5:1 on white and chip backgrounds (WCAG AA) */
   --line: #d2dde4;
   --line-strong: #b4c4cf;
   --panel: rgba(255, 255, 255, 0.9);

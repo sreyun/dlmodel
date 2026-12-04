@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-%E2%89%A53.11-blue)](backend/pyproject.toml)
-[![Release](https://img.shields.io/badge/release-v0.4.6-green)](https://github.com/sreyun/dlmodel/tags)
+[![Release](https://img.shields.io/badge/release-v0.4.7-green)](https://github.com/sreyun/dlmodel/tags)
 [![CI](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml/badge.svg)](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml)
 [![Image](https://img.shields.io/badge/image-Huawei%20SWR-orange)](#部署与镜像)
 
@@ -20,7 +20,7 @@
 - ⏸️ **暂停 / 恢复 / 断点续传** — `paused` 是一等状态：安全停止网络流而非取消，保留任务、进度、已下载文件、断点与日志，恢复后续传（aria2 `continue` / HTTP `Range` / SDK `.temp` / Ollama 服务端缓存）
 - 📊 **下载队列** — 多任务并发（1–8）、单文件多连接、进度 / 速率 / ETA（总大小由各源元数据自动测算，测不出时明确标注「总大小未知」而不是给一个假百分比）、失败重试、瞬时 TLS / 网络错误指数退避重试
 - 🛡️ **优雅重启** — 停机时 `queued` / `running` 任务统一停放落库，下次启动自动重新排队并续传，升级 / 重启不丢任务
-- 🔑 **Bearer Token 鉴权** — 常量时间比较 + 启动门禁（过短 / 弱口令 Token 直接拒绝启动）+ 认证失败限速（频繁错误尝试返回 429）
+- 🔑 **用户名密码登录** — 登录后签发有时效的会话令牌（默认 7 天，改密码即全部失效）；常量时间比较 + 启动门禁（弱口令 / 示例占位值直接拒绝启动）+ 认证失败限速（429）；可选的静态 `ADMIN_TOKEN` 供脚本 / API 调用
 - 🤖 **推理服务集成** — Compose profile 一键拉起 Ollama / vLLM；UI 内基于已下载模型路径生成 vLLM 启动命令（模型路径 + 端口，shell 安全引用），支持模型库扫描与 Ollama 本地模型列表 / 拉取
 - 📱 **消息推送** — 钉钉 / 飞书 / 企业微信群机器人，按事件（开始 / 完成 / 失败 / 取消）开关，出站地址白名单校验，Token 脱敏回显
 - 🗃️ **零外部依赖持久化** — 任务与设置存 SQLite（WAL），`docker compose up -d` 即完整部署，无数据库 / 消息队列 / Node 构建链
@@ -36,20 +36,30 @@
 git clone https://github.com/sreyun/dlmodel.git
 cd dlmodel
 
-# 2. 配置（关键一步：设置强 ADMIN_TOKEN）
+# 2. 配置（关键一步：在 .env 中设置 ADMIN_USERNAME 与强 ADMIN_PASSWORD）
 cp .env.example .env
-python -c "import secrets; print(secrets.token_urlsafe(32))"   # 生成一个强 Token，写入 .env
+python -c "import secrets; print(secrets.token_urlsafe(16))"   # 可用来生成一个强密码
 
 # 3. 启动（默认使用华为云 SWR 加速镜像；若组织为私有仓库需先 docker login swr.cn-east-3.myhuaweicloud.com）
 docker compose up -d
 
-# 4. 打开浏览器，粘贴 ADMIN_TOKEN 登录
+# 4. 打开浏览器，用 ADMIN_USERNAME / ADMIN_PASSWORD 登录
 #    http://<服务器IP>:8080
 ```
 
 登录后新建下载任务（源选 `auto`、目标选 `vLLM`），等待完成后在任务卡片查看落盘路径（模型库页也可查），即可交给 vLLM / Ollama 加载。
 
-> ⚠️ **安全**：默认 Web 监听 `0.0.0.0:8080`。暴露到公网前必须在 `.env` 中设置足够长的随机 `ADMIN_TOKEN`（不足 12 位或命中弱口令表的 Token 会让服务**拒绝启动**），并建议置于反向代理 / HTTPS 之后。`ARIA2_RPC_SECRET` 同样须改为唯一值。
+### 验证安装
+
+```bash
+docker compose ps                                  # web 应为 healthy，aria2 为 running
+curl -fsS http://127.0.0.1:8080/api/health         # 返回 {"ok": true, ...}
+docker compose logs web | grep -iE "warning|error" # 不应出现 MODEL_ROOT / ARIA2_RPC_SECRET 告警
+```
+
+下载一个小模型（如 `Qwen/Qwen3-0.6B`）走通全链路：完成后宿主机 `./data/models/hf/Qwen/Qwen3-0.6B/` 下应能看到权重文件（若改过 `HOST_MODEL_ROOT` 则在该目录下）。
+
+> ⚠️ **安全**：默认 Web 监听 `0.0.0.0:8080`。暴露到公网前必须在 `.env` 中设置强 `ADMIN_PASSWORD`（不足 8 位、命中弱口令表或仍是示例占位值时服务**拒绝启动**），并建议置于反向代理 / HTTPS 之后（登录密码与会话令牌以明文 HTTP 传输时可被窃听）。`ARIA2_RPC_SECRET` 同样须改为唯一值。
 
 ## 架构概览
 
@@ -79,9 +89,13 @@ FastAPI 路由层 ── /api/downloads* /api/settings /api/models /api/services
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `ADMIN_TOKEN` | `changeme` | UI / API 的 Bearer Token，**务必修改**；不足 12 位或弱口令会拒绝启动 |
-| `MODEL_ROOT` | `/models` | 模型权重根目录（compose: `./data/models`） |
-| `DATA_DIR` | `/data` | SQLite `app.db` 与设置（compose: `./data/app`） |
+| `ADMIN_USERNAME` | `admin` | Web 登录用户名 |
+| `ADMIN_PASSWORD` | 空 | Web 登录密码，**必填**（至少 8 位，弱口令 / 占位值拒绝启动）；修改后所有已登录会话失效 |
+| `SESSION_TTL_HOURS` | `168` | 登录会话有效期（小时） |
+| `ADMIN_TOKEN` | 空 | 可选：脚本 / API 用的静态 Bearer Token（≥12 位随机串）；未设 `ADMIN_PASSWORD` 时兼作登录密码（用户名 `admin`），弱值在已设密码时自动禁用 |
+| `MODEL_ROOT` | `/models` | 模型权重根目录，**容器内路径**；一般无需修改 |
+| `HOST_MODEL_ROOT` | `./data/models` | 模型落盘的**宿主机目录**——想把模型存到别处改这个，而不是 `MODEL_ROOT` |
+| `DATA_DIR` | `/data` | SQLite `app.db` 与设置，**容器内路径**（宿主机目录用 `HOST_DATA_DIR`，默认 `./data/app`） |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | HF 镜像地址 |
 | `HF_TOKEN` | 空 | 拉取 gated 模型（镜像端点须支持透传） |
 | `MODELSCOPE_API_TOKEN` | 空 | 魔搭访问 Token |
@@ -114,13 +128,20 @@ FastAPI 路由层 ── /api/downloads* /api/settings /api/models /api/services
 | `./data/app` | `/data`（`DATA_DIR`） | SQLite `app.db`、设置 |
 | `./data/aria2` | `/config` | aria2 配置、会话与 tracker 日志 |
 
-磁盘布局：vLLM / HF 落盘 `{MODEL_ROOT}/hf/<org>/<repo>/`；Ollama 落盘 `{MODEL_ROOT}/ollama`（映射到 Ollama 容器 `/root/.ollama`）。任务记录请在 UI 删除（清理终态仅删记录、不删已下载文件），或自行清理上述目录。
+> ⚠️ `MODEL_ROOT` 是容器内路径，`HOST_MODEL_ROOT` 才是宿主机目录。想把模型存到 `/mnt/big/models`，应设置 `HOST_MODEL_ROOT=/mnt/big/models`（`MODEL_ROOT` 保持 `/models`）。把宿主机路径写进 `MODEL_ROOT` **不会**改变保存位置——模型仍落在 `HOST_MODEL_ROOT`（默认 `./data/models`），web 启动日志会告警并给出应改的变量；Windows 路径（如 `D:\models`）写进 `MODEL_ROOT` 还会让 `docker compose up` 直接报错。v0.4.6 及更早版本中这种配置会让 aria2 下载的文件落进容器内部。
+
+磁盘布局：vLLM / HF 落盘 `{MODEL_ROOT}/hf/<org>/<repo>/`；Ollama 由 Ollama 服务自行存储，使用 `--profile ollama` 时落盘 `{MODEL_ROOT}/ollama`（映射到 Ollama 容器 `/root/.ollama`），`OLLAMA_BASE_URL` 指向外部 Ollama 时则在该服务自己的目录。任务记录请在 UI 删除（清理终态仅删记录、不删已下载文件），或自行清理上述目录。
 
 </details>
 
 ## API 概览
 
-除 `GET /api/health` 外，所有端点均需 `Authorization: Bearer <ADMIN_TOKEN>`。
+除 `GET /api/health` 与 `POST /api/auth/login` 外，所有端点均需 `Authorization: Bearer <令牌>`：令牌为登录返回的会话令牌，或静态 `ADMIN_TOKEN`。
+
+```bash
+TOKEN=$(curl -fsS -X POST http://127.0.0.1:8080/api/auth/login   -H 'Content-Type: application/json'   -d '{"username":"admin","password":"<你的密码>"}' | python -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/downloads
+```
 
 | 方法与路径 | 说明 |
 |------------|------|
@@ -139,6 +160,8 @@ FastAPI 路由层 ── /api/downloads* /api/settings /api/models /api/services
 | `GET /api/models` · `DELETE /api/models/{id}` | 模型库扫描（路径 / 占用大小）与删除（**会删除磁盘上的模型目录**，任务记录删除则不动文件） |
 | `GET /api/services/ollama/health` · `…/models` · `POST …/pull` | Ollama 健康、本地模型列表、拉取（tag 可覆盖；拉取返回 202 和任务 `id`，进度走下载任务接口） |
 | `GET /api/services/vllm/health` · `…/launch-command` | vLLM 健康、启动命令生成 |
+| `POST /api/auth/login` | 用户名密码登录，返回 `{token, expires_at, username}`（失败 401，频繁失败 429） |
+| `POST /api/auth/logout` | 退出登录：轮换会话密钥，所有已签发的会话令牌立即失效 |
 | `POST /api/auth/verify` | 校验 Token |
 | `GET /api/health` | 存活探针（免鉴权，供容器 healthcheck） |
 
@@ -158,9 +181,9 @@ docker compose --profile ollama up -d      # 本机 API: http://127.0.0.1:11434
 docker compose --profile vllm up -d        # OpenAI 兼容: http://127.0.0.1:8000，需 NVIDIA Container Toolkit
 ```
 
-- `VLLM_MODEL` 必须填**已下载的具体仓库路径**（如 `/models/hf/Qwen/Qwen3-0.6B`），不能是 `/models/hf` 根目录；下载完成后写入 `.env` 并 recreate `vllm`
+- `VLLM_MODEL` 必须填**已下载的具体仓库路径**（如 `/models/hf/Qwen/Qwen3-0.6B`，即任务卡片显示的落盘路径），不能是 `/models/hf` 根目录；下载完成后写入 `.env` 并 recreate `vllm`。vLLM 容器以与 web 相同的 `MODEL_ROOT` 路径挂载模型目录，UI 生成的启动命令可直接使用
 - vLLM 镜像默认 `vllm/vllm-openai:latest` + `runtime: nvidia`，`HUGGING_FACE_HUB_TOKEN` 由 `HF_TOKEN` 透传
-- Ollama 拉取的模型保存在 `{MODEL_ROOT}/ollama`（映射到容器 `/root/.ollama`），与下载页的 Ollama 源共用
+- 使用 `--profile ollama` 时，Ollama 拉取的模型保存在宿主机 `{HOST_MODEL_ROOT}/ollama`（映射到容器 `/root/.ollama`），与下载页的 Ollama 源共用；`OLLAMA_BASE_URL` 指向外部 Ollama 时由该服务自行存储
 
 ## 常见问题 / 故障排查
 
@@ -187,6 +210,19 @@ RPC 失败时自动降级为单流 HTTP 续传（日志提示「aria2 不可用�
 
 **8. 任务反复失败想查原因？**
 每个任务的状态消息（`message`）会显示失败原因或当前阶段（来源解析、回退、第几次重试），`GET /api/downloads/{id}` 可直接查看；服务端日志（`docker compose logs web`，JSON 格式）含带任务 ID 的完整时间线，Token 等敏感信息已脱敏。
+
+**9. 下载显示完成，但在我期望的宿主机目录里找不到模型？**
+几乎都是把**宿主机路径写进了 `MODEL_ROOT`**。`MODEL_ROOT` 是容器内路径（保持 `/models`），宿主机目录应设 `HOST_MODEL_ROOT`。
+- **v0.4.7 起**：模型实际在 `HOST_MODEL_ROOT`（默认仓库下 `./data/models/hf/...`），去那里找即可；`docker compose logs web` 会有「MODEL_ROOT=… 是容器内路径」告警并给出正确写法。改好 `.env` 后把已下载目录移动到新的 `HOST_MODEL_ROOT` 下，再 `docker compose up -d --force-recreate`。
+- **v0.4.6 及更早**：aria2 下载的文件会落进 aria2 容器内部。请在 `docker compose down` **之前**用 `docker compose cp aria2:<路径> ./`（HTTP / ModelScope 下载的用 `web:<路径>`）拷出，再升级并修正配置。v0.4.7 起即使挂载不一致，aria2 写错位置也会在任务日志提示并改用 HTTP 落盘，文件确实不存在时任务失败而不会误报完成。
+
+**10. 如何把已下载的模型拷到别处？**
+模型就在宿主机 `{HOST_MODEL_ROOT}/hf/<组织>/<仓库>/`（默认 `./data/models/hf/...`），任务「已完成」后直接 `cp -r` / `rsync -a` / `robocopy` 即可；目录中残留 `*.aria2` 文件说明该文件未下完。Ollama 模型为按 digest 存储的 blob，整体复制 `ollama/models/` 目录，或在目标机重新 `ollama pull`。
+
+**11. 安全提示**
+- `ADMIN_PASSWORD`（或未设密码时的 `ADMIN_TOKEN`）为 `.env.example` 中的占位值或弱口令时服务**拒绝启动**；会话签名密钥保存在 `DATA_DIR/session.key`：点「退出」会轮换密钥，**所有浏览器的会话立即失效**；修改密码同样使全部会话失效；手动删除该文件需重启服务后生效；`ARIA2_RPC_SECRET` 为默认值时启动日志会告警，请改为唯一随机值（同一 Docker 网络内的容器可借 aria2 RPC 向模型卷写文件）。
+- 配置 `HF_TOKEN` 后，Token 会随请求发往 `HF_ENDPOINT`（默认第三方镜像 hf-mirror.com）。若不信任该镜像，请把 `HF_ENDPOINT` 改为 `https://huggingface.co` 或仅在需要 gated 模型时临时配置 Token。
+- 认证失败限速按客户端 IP 计数（登录与静态 `ADMIN_TOKEN` 受限；已登录的有效会话不受影响，不会被他人刷失败请求锁死）。置于反向代理之后请把 `FORWARDED_ALLOW_IPS` 设为代理地址，**切勿设为 `*`**（任何人都能伪造 X-Forwarded-For 绕过限速）。
 
 ## 路线图
 
