@@ -17,6 +17,7 @@ async def resolve_source(
     *,
     ms_exists,
     hf_exists,
+    swr_exists=None,
 ) -> list[str]:
     if target == "ollama":
         if source not in ("auto", "ollama"):
@@ -25,6 +26,18 @@ async def resolve_source(
 
     if source != "auto":
         return [source]
+
+    # A model already synced to the domestic OCI mirror is the fastest copy there
+    # is (CDN inside China, exact sizes + sha256). Unlike the other probes, an
+    # error here means "skip it": the mirror is an accelerator, never a requirement.
+    if swr_exists is not None:
+        try:
+            if await swr_exists(name):
+                # The download loop re-checks each fallback before using it, so
+                # probing them now would only delay the fast path (~seconds).
+                return ["swr", "modelscope", "huggingface"]
+        except Exception:
+            pass
 
     # Prefer ModelScope when present, but always keep Hugging Face as download fallback.
     # A transient probe error must not fail resolution: treat "unknown" as present so

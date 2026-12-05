@@ -21,6 +21,7 @@ from app.downloaders import (
     download_ollama,
     hf_repo_exists,
     ms_repo_exists,
+    swr,
 )
 from app.downloaders.base import (
     DownloadCancelled,
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 _TERMINAL = frozenset({"completed", "failed", "cancelled"})
 _SOURCE_ZH = {
+    "swr": "国内镜像（SWR）",
     "huggingface": "Hugging Face",
     "modelscope": "ModelScope",
     "ollama": "Ollama",
@@ -806,6 +808,23 @@ class DownloadQueue:
         model_root = get_settings().model_root
         ms_cache: dict[str, bool] = {}
         hf_cache: dict[str, bool] = {}
+        try:
+            mirror = swr.configured_mirror()
+        except ValueError as exc:
+            mirror = None
+            await on_log(f"⚠ {exc}；已跳过国内镜像")
+        swr_cache: dict[str, swr.HfSnapshot | None] = {}
+
+        async def swr_exists(name: str) -> bool:
+            if name not in swr_cache:
+                try:
+                    swr_cache[name] = await swr.hf_snapshot(
+                        name, task.get("revision"), mirror
+                    )
+                except Exception as exc:
+                    swr_cache[name] = None
+                    await on_log(f"国内镜像暂不可用（{exc}），使用其他下载源")
+            return swr_cache[name] is not None
 
         async def ms_exists(name: str) -> bool:
             if name not in ms_cache:
@@ -835,7 +854,14 @@ class DownloadQueue:
             task["target"],
             ms_exists=ms_exists,
             hf_exists=hf_exists,
+            swr_exists=swr_exists if mirror is not None else None,
         )
+        if mirror is not None and task["source"] == "auto" and task["target"] != "ollama":
+            if "swr" not in sources:
+                await on_log(
+                    "国内镜像尚未同步该模型，使用其他下载源"
+                    f"（可在此申请同步，下次即可走国内加速：{swr.SYNC_MODEL_URL}）"
+                )
 
         found_any = False
         errors: list[str] = []
@@ -846,6 +872,33 @@ class DownloadQueue:
                 raise DownloadPaused()
             label = _SOURCE_ZH.get(source, source)
             try:
+                if source == "swr":
+                    snapshot = swr_cache.get(task["name"])
+                    if snapshot is None or mirror is None:
+                        errors.append(f"{label}：未同步")
+                        continue
+                    found_any = True
+                    dest = ensure_under_model_root(model_root, task["dest_path"])
+                    self._check_dest_writable(dest)
+                    dest_key = str(dest)
+                    if dest_key in self._busy_dests:
+                        raise RuntimeError("目标目录仍有未结束的下载，请稍后再试")
+                    self._busy_dests.add(dest_key)
+                    self._dest_holders[dest_key] = task["id"]
+                    try:
+                        await swr.download_swr_hf(
+                            snapshot,
+                            task["name"],
+                            dest,
+                            mirror=mirror,
+                            aria2=self._aria2_for_task(task["id"]),
+                            connections=settings["aria2_connections"],
+                            on_progress=on_progress,
+                            on_log=on_log,
+                        )
+                    finally:
+                        self._release_dest(dest_key, task["id"])
+                    return
                 if source == "huggingface":
                     if not await hf_exists(task["name"]):
                         errors.append(f"{label}：未找到模型")
@@ -921,6 +974,10 @@ class DownloadQueue:
                     return
                 if source == "ollama":
                     found_any = True
+                    if await self._try_swr_ollama(
+                        task, mirror, settings, model_root, on_progress, on_log
+                    ):
+                        return
                     await download_ollama(
                         task["name"],
                         settings["ollama_base_url"],
@@ -951,6 +1008,47 @@ class DownloadQueue:
             tried = "、".join(_SOURCE_ZH.get(s, s) for s in sources)
             raise RuntimeError(f"在尝试的源中未找到模型（已尝试：{tried}）")
         raise RuntimeError("；".join(errors) if errors else "下载失败")
+
+    async def _try_swr_ollama(
+        self, task, mirror, settings, model_root, on_progress, on_log
+    ) -> bool:
+        """Ollama model from the domestic mirror, written into the bundled store.
+
+        Only attempted when ``MODEL_ROOT/ollama`` exists, i.e. the compose
+        ``ollama`` profile shares its model directory with this container. Any
+        failure falls back to Ollama's own (slow, overseas) pull.
+        """
+        store = ollama_root(model_root)
+        if mirror is None or not store.is_dir():
+            return False
+        try:
+            snapshot = await swr.ollama_snapshot(task["name"], mirror)
+        except Exception as exc:
+            await on_log(f"国内镜像暂不可用（{exc}），使用 Ollama 拉取")
+            return False
+        if snapshot is None:
+            await on_log(
+                "国内镜像尚未同步该 Ollama 模型，使用 Ollama 拉取"
+                f"（可在此申请同步：{swr.SYNC_IMAGE_URL}）"
+            )
+            return False
+        try:
+            return await swr.download_swr_ollama(
+                snapshot,
+                task["name"],
+                store / "models",
+                mirror=mirror,
+                base_url=settings["ollama_base_url"],
+                aria2=self._aria2_for_task(task["id"]),
+                connections=settings["aria2_connections"],
+                on_progress=on_progress,
+                on_log=on_log,
+            )
+        except (DownloadCancelled, DownloadPaused, DownloadRemoved, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            await on_log(f"国内镜像下载失败：{exc}；改用 Ollama 拉取")
+            return False
 
     def _check_dest_writable(self, dest: Path) -> None:
         """Fail fast (with a path hint) on a full or non-writable target dir."""

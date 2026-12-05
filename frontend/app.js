@@ -368,7 +368,7 @@ function showLogin(message, prefillUser) {
           <h1>本机模型中心</h1>
           <p>一站完成模型下载、目录管理，并挂接 vLLM / Ollama。针对国内网络做了镜像与加速默认配置。</p>
           <ul>
-            <li>只填模型名，自动选择魔搭 / HF 镜像</li>
+            <li>只填模型名，自动选择国内镜像 / 魔搭 / HF 镜像</li>
             <li>任务进度、速度、ETA 一眼可见</li>
             <li>管理端与推理服务可分离部署</li>
           </ul>
@@ -464,7 +464,7 @@ function renderDownload(gen) {
     `
     ${pageHead(
       "下载模型",
-      "填写模型名即可；推荐「自动」源（优先魔搭，失败回落 HF 镜像）。",
+      "填写模型名即可；推荐「自动」源（已同步的模型走国内镜像，其次魔搭，最后 HF 镜像）。",
       btnLink("#/tasks", "查看任务"),
     )}
     <div id="dl-msg" aria-live="polite"></div>
@@ -485,7 +485,7 @@ function renderDownload(gen) {
             <fieldset class="choice-set">
               <legend>下载源</legend>
               <div class="choice-grid" id="source-choices">
-                <label class="choice"><input type="radio" name="source" value="auto" checked><strong>自动</strong><span>优先魔搭，回落 HF 镜像</span></label>
+                <label class="choice"><input type="radio" name="source" value="auto" checked><strong>自动</strong><span>国内镜像优先，再魔搭 / HF 镜像</span></label>
                 <label class="choice"><input type="radio" name="source" value="modelscope"><strong>ModelScope</strong><span>魔搭社区直连</span></label>
                 <label class="choice"><input type="radio" name="source" value="huggingface"><strong>Hugging Face</strong><span>走国内镜像加速</span></label>
                 <label class="choice"><input type="radio" name="source" value="ollama"><strong>Ollama</strong><span>官方库 pull</span></label>

@@ -88,6 +88,7 @@ FastAPI ルート ── /api/downloads* /api/settings /api/models /api/services
 | `DATA_DIR` | `/data` | SQLite `app.db` と設定（compose: `./data/app`） |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | HF ミラーのエンドポイント |
 | `HF_TOKEN` | 空 | gated モデル用（ミラー側でトークン透過が必要） |
+| `SWR_MIRROR` | `swr.cn-east-3.myhuaweicloud.com/sreyun` | 中国国内のモデルミラー `<レジストリ>/<名前空間>`。`auto` と Ollama は同期済みモデルをここから優先取得。`off` で無効 |
 | `MODELSCOPE_API_TOKEN` | 空 | ModelScope アクセストークン |
 | `ARIA2_RPC_URL` | `http://aria2:6800/jsonrpc` | aria2 制御面アドレス |
 | `ARIA2_RPC_SECRET` | `dlmodel` | aria2 サービスと一致させること。本番では必須変更 |

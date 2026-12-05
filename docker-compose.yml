@@ -27,6 +27,8 @@ x-web-env: &web-env
   HOST_MODEL_ROOT: ${HOST_MODEL_ROOT:-./data/models}
   DATA_DIR: ${DATA_DIR:-/data}
   HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
+  # Domestic model mirror tried first by `auto` / Ollama ("off" disables it).
+  SWR_MIRROR: ${SWR_MIRROR:-swr.cn-east-3.myhuaweicloud.com/sreyun}
   HF_TOKEN: ${HF_TOKEN:-}
   MODELSCOPE_API_TOKEN: ${MODELSCOPE_API_TOKEN:-}
   ARIA2_RPC_URL: ${ARIA2_RPC_URL:-http://aria2:6800/jsonrpc}
@@ -124,6 +126,7 @@ services:
 
   vllm:
     profiles: ["vllm"]
+    # Slow pulls in China: VLLM_IMAGE=swr.cn-east-3.myhuaweicloud.com/sreyun/docker.io/vllm/vllm-openai:<tag>
     image: ${VLLM_IMAGE:-vllm/vllm-openai:latest}
     runtime: ${VLLM_RUNTIME:-nvidia}
     ports:

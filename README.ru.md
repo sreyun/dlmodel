@@ -88,6 +88,7 @@ docker compose up -d
 | `DATA_DIR` | `/data` | SQLite `app.db` и настройки (compose: `./data/app`) |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | Адрес зеркала HF |
 | `HF_TOKEN` | пусто | Для gated-моделей (зеркало должно поддерживать проброс токена) |
+| `SWR_MIRROR` | `swr.cn-east-3.myhuaweicloud.com/sreyun` | Зеркало моделей в Китае `<реестр>/<пространство>`; `auto` и Ollama сначала берут синхронизированные модели отсюда; `off` — отключить |
 | `MODELSCOPE_API_TOKEN` | пусто | Токен ModelScope |
 | `ARIA2_RPC_URL` | `http://aria2:6800/jsonrpc` | Адрес RPC-панели aria2 |
 | `ARIA2_RPC_SECRET` | `dlmodel` | Должен совпадать с сервисом aria2; в проде обязательно заменить |

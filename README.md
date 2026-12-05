@@ -16,7 +16,7 @@
 
 ## 功能特性
 
-- 🔄 **多源自动回退** — `auto` 源先探测 ModelScope、再回落 HF 镜像；每个源内部按 **aria2 多连接 → 单流 HTTP 断点续传 → 原生 SDK** 逐级降级，无需代理即可直连 hf-mirror.com / 魔搭
+- 🔄 **多源自动回退** — `auto` 源优先使用**国内镜像**（已同步到华为云 SWR 的模型，国内 CDN 直连、逐文件 SHA-256 校验），其次 ModelScope、再回落 HF 镜像；Ollama 模型同样优先走国内镜像；每个源内部按 **aria2 多连接 → 单流 HTTP 断点续传 → 原生 SDK** 逐级降级，无需代理即可直连 hf-mirror.com / 魔搭
 - ⏸️ **暂停 / 恢复 / 断点续传** — `paused` 是一等状态：安全停止网络流而非取消，保留任务、进度、已下载文件、断点与日志，恢复后续传（aria2 `continue` / HTTP `Range` / SDK `.temp` / Ollama 服务端缓存）
 - 📊 **下载队列** — 多任务并发（1–8）、单文件多连接、进度 / 速率 / ETA（总大小由各源元数据自动测算，测不出时明确标注「总大小未知」而不是给一个假百分比）、失败重试、瞬时 TLS / 网络错误指数退避重试
 - 🛡️ **优雅重启** — 停机时 `queued` / `running` 任务统一停放落库，下次启动自动重新排队并续传，升级 / 重启不丢任务
@@ -98,6 +98,7 @@ FastAPI 路由层 ── /api/downloads* /api/settings /api/models /api/services
 | `DATA_DIR` | `/data` | SQLite `app.db` 与设置，**容器内路径**（宿主机目录用 `HOST_DATA_DIR`，默认 `./data/app`） |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | HF 镜像地址 |
 | `HF_TOKEN` | 空 | 拉取 gated 模型（镜像端点须支持透传） |
+| `SWR_MIRROR` | `swr.cn-east-3.myhuaweicloud.com/sreyun` | 国内模型镜像（`<域名>/<命名空间>`）；`auto` 源与 Ollama 优先从这里下载已同步的模型，设为 `off` 关闭 |
 | `MODELSCOPE_API_TOKEN` | 空 | 魔搭访问 Token |
 | `ARIA2_RPC_URL` | `http://aria2:6800/jsonrpc` | aria2 控制面地址 |
 | `ARIA2_RPC_SECRET` | `dlmodel` | 须与 aria2 服务一致，生产必改 |
@@ -182,7 +183,7 @@ docker compose --profile vllm up -d        # OpenAI 兼容: http://127.0.0.1:800
 ```
 
 - `VLLM_MODEL` 必须填**已下载的具体仓库路径**（如 `/models/hf/Qwen/Qwen3-0.6B`，即任务卡片显示的落盘路径），不能是 `/models/hf` 根目录；下载完成后写入 `.env` 并 recreate `vllm`。vLLM 容器以与 web 相同的 `MODEL_ROOT` 路径挂载模型目录，UI 生成的启动命令可直接使用
-- vLLM 镜像默认 `vllm/vllm-openai:latest` + `runtime: nvidia`，`HUGGING_FACE_HUB_TOKEN` 由 `HF_TOKEN` 透传
+- vLLM 镜像默认 `vllm/vllm-openai:latest` + `runtime: nvidia`，`HUGGING_FACE_HUB_TOKEN` 由 `HF_TOKEN` 透传。国内拉取慢时可在 `.env` 改用 SWR 同步好的镜像，例如 `VLLM_IMAGE=swr.cn-east-3.myhuaweicloud.com/sreyun/docker.io/vllm/vllm-openai:v0.11.2`（可用标签见 [已同步清单](https://github.com/sreyun/docker-registry-mirrors/blob/main/IMAGES.md)）
 - 使用 `--profile ollama` 时，Ollama 拉取的模型保存在宿主机 `{HOST_MODEL_ROOT}/ollama`（映射到容器 `/root/.ollama`），与下载页的 Ollama 源共用；`OLLAMA_BASE_URL` 指向外部 Ollama 时由该服务自行存储
 
 ## 常见问题 / 故障排查
@@ -219,7 +220,13 @@ RPC 失败时自动降级为单流 HTTP 续传（日志提示「aria2 不可用�
 **10. 如何把已下载的模型拷到别处？**
 模型就在宿主机 `{HOST_MODEL_ROOT}/hf/<组织>/<仓库>/`（默认 `./data/models/hf/...`），任务「已完成」后直接 `cp -r` / `rsync -a` / `robocopy` 即可；目录中残留 `*.aria2` 文件说明该文件未下完。Ollama 模型为按 digest 存储的 blob，整体复制 `ollama/models/` 目录，或在目标机重新 `ollama pull`。
 
-**11. 安全提示**
+**11. 国内镜像（SWR）是什么？为什么有的模型没走它？**
+[docker-registry-mirrors](https://github.com/sreyun/docker-registry-mirrors) 把 HuggingFace / Ollama 模型按需同步到华为云 SWR（上海）。`auto` 源会先查这里：已同步就从国内 CDN 下载（aria2 多连接，每个文件按清单 SHA-256 校验，可暂停续传），日志显示「使用国内镜像 …（提交 xxxx）」；未同步则自动改走魔搭 / HF 镜像，日志附带申请同步的链接，同步后下次即可加速。
+- 镜像是**同步那一刻的快照**，不会自动跟随上游；需要最新提交时把版本（Revision）填为具体提交 sha，或显式选择 HF / 魔搭源（显式选源不会走国内镜像）。
+- Ollama：仅在使用 `--profile ollama`（模型目录与 web 共享）时直接写入 Ollama 模型目录，写完通过 Ollama API 确认可见；指向外部 Ollama 时自动回退为 Ollama 自身拉取。
+- 自建同步服务（Fork 后同步到自己的命名空间 / 仓库）时把 `SWR_MIRROR` 改为 `<域名>/<命名空间>`；走标准 Registry 匿名令牌流程，不绑定华为云。不需要时设 `SWR_MIRROR=off`。
+
+**12. 安全提示**
 - `ADMIN_PASSWORD`（或未设密码时的 `ADMIN_TOKEN`）为 `.env.example` 中的占位值或弱口令时服务**拒绝启动**；会话签名密钥保存在 `DATA_DIR/session.key`：点「退出」会轮换密钥，**所有浏览器的会话立即失效**；修改密码同样使全部会话失效；手动删除该文件需重启服务后生效；`ARIA2_RPC_SECRET` 为默认值时启动日志会告警，请改为唯一随机值（同一 Docker 网络内的容器可借 aria2 RPC 向模型卷写文件）。
 - 配置 `HF_TOKEN` 后，Token 会随请求发往 `HF_ENDPOINT`（默认第三方镜像 hf-mirror.com）。若不信任该镜像，请把 `HF_ENDPOINT` 改为 `https://huggingface.co` 或仅在需要 gated 模型时临时配置 Token。
 - 认证失败限速按客户端 IP 计数（登录与静态 `ADMIN_TOKEN` 受限；已登录的有效会话不受影响，不会被他人刷失败请求锁死）。置于反向代理之后请把 `FORWARDED_ALLOW_IPS` 设为代理地址，**切勿设为 `*`**（任何人都能伪造 X-Forwarded-For 绕过限速）。

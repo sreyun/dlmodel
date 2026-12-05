@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     host_model_root: str | None = None  # informational (compose passes it)
     data_dir: str = "/data"
     hf_endpoint: str = "https://hf-mirror.com"
+    # Domestic OCI mirror of synced HF / Ollama models (sreyun/docker-registry-mirrors).
+    # "<registry>/<namespace>"; empty or "off" disables it.
+    swr_mirror: str = "swr.cn-east-3.myhuaweicloud.com/sreyun"
     hf_token: str | None = None
     modelscope_api_token: str | None = None
     aria2_rpc_url: str = "http://aria2:6800/jsonrpc"

@@ -100,6 +100,7 @@ All configuration is provided via `.env` in the repository root (defaults in par
 | `DATA_DIR` | `/data` | SQLite `app.db` and settings, a **container path** (host directory: `HOST_DATA_DIR`, default `./data/app`) |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | HF mirror endpoint |
 | `HF_TOKEN` | empty | For gated models (mirror endpoint must support token pass-through) |
+| `SWR_MIRROR` | `swr.cn-east-3.myhuaweicloud.com/sreyun` | Domestic (China) model mirror `<registry>/<namespace>`; `auto` and Ollama downloads try models synced there first; `off` disables it |
 | `MODELSCOPE_API_TOKEN` | empty | ModelScope API token |
 | `ARIA2_RPC_URL` | `http://aria2:6800/jsonrpc` | aria2 RPC endpoint |
 | `ARIA2_RPC_SECRET` | `dlmodel` | Must match the aria2 service; change in production |
