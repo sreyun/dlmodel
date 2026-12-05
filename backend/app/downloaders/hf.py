@@ -20,7 +20,17 @@ from app.paths import safe_path_under
 
 # ``DownloadRemoved`` is re-exported here for backward compatibility: existing
 # callers (and tests) import it from ``app.downloaders.hf``.
-__all__ = ["hf_repo_exists", "download_hf", "DownloadRemoved"]
+__all__ = ["hf_repo_exists", "download_hf", "DownloadRemoved", "Aria2OutputMissing"]
+
+
+class Aria2OutputMissing(RuntimeError):
+    """aria2 reported ``complete`` but the file is not where this process looks.
+
+    aria2 runs in its own container and receives *our* path. When the two
+    containers do not mount the model volume at the same path (typically
+    ``MODEL_ROOT`` changed away from the ``/models`` mount), aria2 happily writes
+    into its own filesystem and the model never reaches the host directory.
+    """
 
 
 async def hf_repo_exists(name: str, endpoint: str, token: str | None) -> bool:
@@ -76,6 +86,12 @@ async def _download_with_aria2(
         # to hand this same file to the HTTP fallback: make aria2 let go of it.
         await _stop_aria2(aria2, gid)
         raise
+    if not file_dest.is_file():
+        raise Aria2OutputMissing(
+            f"aria2 报告完成，但 {file_dest} 不存在：aria2 与 web 容器挂载的模型目录"
+            "路径不一致（请确认 MODEL_ROOT 与两个容器的卷挂载路径相同，"
+            "宿主机目录请用 HOST_MODEL_ROOT 配置）"
+        )
 
 
 async def _stop_aria2(aria2: Aria2Client, gid: str) -> None:
@@ -135,7 +151,8 @@ async def _download_hf_file(
     on_progress: ProgressCallback,
     on_log: LogCallback,
     retries: int,
-) -> None:
+) -> bool:
+    """Download one file; returns whether aria2 is still fit for the next files."""
     url = _hf_download_url(name, filename, revision, endpoint)
     file_dest = safe_path_under(Path(dest), filename)
     await on_log(f"正在下载 {filename}")
@@ -157,11 +174,24 @@ async def _download_hf_file(
                 headers=aria2_headers,
                 max_tries=max(1, retries + 1),
             )
-            return
+            return True
         except DownloadControl:
             # cancel / pause / aria2-removed must not be mistaken for an aria2
             # failure and silently retried over HTTP; propagate to the queue.
             raise
+        except Aria2OutputMissing as exc:
+            # Every later file would vanish the same way: stop using aria2 for
+            # this download so the model really lands under MODEL_ROOT.
+            await on_log(f"⚠ {exc}；本任务后续改用 HTTP 下载（aria2 容器内可能残留副本）")
+            await http_download(
+                url,
+                file_dest,
+                on_progress=on_progress,
+                headers=auth_headers,
+                retries=retries,
+                on_log=on_log,
+            )
+            return False
         except Exception as exc:
             await on_log(f"aria2 下载 {filename} 失败：{exc}；回退到 HTTP 断点续传")
             await http_download(
@@ -172,7 +202,7 @@ async def _download_hf_file(
                 retries=retries,
                 on_log=on_log,
             )
-            return
+            return True
 
     await on_log("aria2 不可用；使用 HTTP 断点续传下载")
     await http_download(
@@ -183,6 +213,7 @@ async def _download_hf_file(
         retries=retries,
         on_log=on_log,
     )
+    return use_aria2
 
 
 def _field(entry: object, *names: str) -> object:
@@ -554,7 +585,7 @@ async def download_hf(
             file_path.unlink(missing_ok=True)
 
         await on_log(f"({index}/{len(files)}) 正在下载 {filename}")
-        await _download_hf_file(
+        use_aria2 = await _download_hf_file(
             name,
             filename,
             revision,
@@ -568,7 +599,11 @@ async def download_hf(
             on_log,
             retries,
         )
-        if digest is not None and file_path.is_file():
+        if not file_path.is_file():
+            # Never report a download as done when nothing landed on disk: the
+            # checks below used to skip silently in exactly that case.
+            raise RuntimeError(f"{filename} 下载结束但未写入 {file_path}")
+        if digest is not None:
             await on_log(f"({index}/{len(files)}) 正在校验 {filename}")
             if not await _verify_cached(file_path, digest, file_progress):
                 file_path.unlink(missing_ok=True)
@@ -578,7 +613,7 @@ async def download_hf(
                 )
         actual = sizes.get(filename)
         if actual is None:
-            actual = file_path.stat().st_size if file_path.is_file() else 0
+            actual = file_path.stat().st_size
             sizes[filename] = actual
             unsized_left = max(0, unsized_left - 1)
         completed_before += actual

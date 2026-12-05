@@ -36,6 +36,18 @@ def _offline_ms_size_probe(monkeypatch):
     )
 
 
+async def _land_file(url, dest, **kwargs):
+    """http_download 替身：像真实下载器一样把文件落盘（下载后会核对文件存在）。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"x")
+
+
+async def _aria2_land(uris, out_dir, out_name, connections, **kwargs):
+    """aria2.add_uri 替身：与 web 共享挂载，文件落在给定目录。"""
+    Path(out_dir, out_name).write_bytes(b"x")
+    return "gid-1"
+
+
 def _hf_404():
     return RepositoryNotFoundError(
         "not found",
@@ -120,7 +132,7 @@ async def test_hf_repo_exists_transport_error_raises():
 
 
 @pytest.mark.asyncio
-async def test_download_hf_uses_http_fallback_when_aria2_missing():
+async def test_download_hf_uses_http_fallback_when_aria2_missing(tmp_path):
     logs = []
 
     async def on_log(m):
@@ -131,7 +143,7 @@ async def test_download_hf_uses_http_fallback_when_aria2_missing():
         patch(
             "app.downloaders.hf.hf_hub_url", return_value="https://hf.co/file.bin"
         ) as url_mock,
-        patch("app.downloaders.hf.http_download", new_callable=AsyncMock) as http_mock,
+        patch("app.downloaders.hf.http_download", side_effect=_land_file) as http_mock,
     ):
         MockApi.return_value.list_repo_files = MagicMock(return_value=["file.bin"])
 
@@ -140,7 +152,7 @@ async def test_download_hf_uses_http_fallback_when_aria2_missing():
 
         await download_hf(
             "org/model",
-            Path("/tmp/dest"),
+            tmp_path,
             endpoint="https://hf.co",
             token=None,
             revision="main",
@@ -155,7 +167,7 @@ async def test_download_hf_uses_http_fallback_when_aria2_missing():
 
 
 @pytest.mark.asyncio
-async def test_download_hf_aria2_failure_falls_back():
+async def test_download_hf_aria2_failure_falls_back(tmp_path):
     aria2 = MagicMock()
     aria2.is_available = AsyncMock(return_value=True)
     aria2.add_uri = AsyncMock(return_value="gid-1")
@@ -169,7 +181,7 @@ async def test_download_hf_aria2_failure_falls_back():
     with (
         patch("app.downloaders.hf.HfApi") as MockApi,
         patch("app.downloaders.hf.hf_hub_url", return_value="https://hf.co/file.bin"),
-        patch("app.downloaders.hf.http_download", new_callable=AsyncMock) as http_mock,
+        patch("app.downloaders.hf.http_download", side_effect=_land_file) as http_mock,
         patch("app.downloaders.hf.asyncio.sleep", new_callable=AsyncMock),
     ):
         MockApi.return_value.list_repo_files = MagicMock(return_value=["file.bin"])
@@ -179,7 +191,7 @@ async def test_download_hf_aria2_failure_falls_back():
 
         await download_hf(
             "org/model",
-            Path("/tmp/dest"),
+            tmp_path,
             endpoint="https://hf.co",
             token=None,
             revision="main",
@@ -194,13 +206,13 @@ async def test_download_hf_aria2_failure_falls_back():
 
 
 @pytest.mark.asyncio
-async def test_download_hf_token_uses_authenticated_http():
+async def test_download_hf_token_uses_authenticated_http(tmp_path):
     with (
         patch("app.downloaders.hf.HfApi") as MockApi,
         patch(
             "app.downloaders.hf.hf_hub_url", return_value="https://hf.co/file.bin"
         ),
-        patch("app.downloaders.hf.http_download", new_callable=AsyncMock) as http_mock,
+        patch("app.downloaders.hf.http_download", side_effect=_land_file) as http_mock,
     ):
         MockApi.return_value.list_repo_files = MagicMock(return_value=["file.bin"])
 
@@ -212,7 +224,7 @@ async def test_download_hf_token_uses_authenticated_http():
 
         await download_hf(
             "org/model",
-            Path("/tmp/dest"),
+            tmp_path,
             endpoint="https://hf.co",
             token="secret-token",
             revision="main",
@@ -227,10 +239,10 @@ async def test_download_hf_token_uses_authenticated_http():
 
 
 @pytest.mark.asyncio
-async def test_download_hf_token_prefers_aria2_with_auth_header():
+async def test_download_hf_token_prefers_aria2_with_auth_header(tmp_path):
     aria2 = MagicMock()
     aria2.is_available = AsyncMock(return_value=True)
-    aria2.add_uri = AsyncMock(return_value="gid-1")
+    aria2.add_uri = AsyncMock(side_effect=_aria2_land)
     aria2.tell_status = AsyncMock(
         return_value={
             "status": "complete",
@@ -244,7 +256,7 @@ async def test_download_hf_token_prefers_aria2_with_auth_header():
     with (
         patch("app.downloaders.hf.HfApi") as MockApi,
         patch("app.downloaders.hf.hf_hub_url", return_value="https://hf.co/file.bin"),
-        patch("app.downloaders.hf.http_download", new_callable=AsyncMock) as http_mock,
+        patch("app.downloaders.hf.http_download", side_effect=_land_file) as http_mock,
         patch("app.downloaders.hf.asyncio.sleep", new_callable=AsyncMock),
     ):
         MockApi.return_value.list_repo_files = MagicMock(return_value=["file.bin"])
@@ -257,7 +269,7 @@ async def test_download_hf_token_prefers_aria2_with_auth_header():
 
         await download_hf(
             "org/model",
-            Path("/tmp/dest"),
+            tmp_path,
             endpoint="https://hf.co",
             token="secret-token",
             revision="main",
@@ -273,13 +285,13 @@ async def test_download_hf_token_prefers_aria2_with_auth_header():
 
 
 @pytest.mark.asyncio
-async def test_download_hf_blank_token_skips_auth_header():
+async def test_download_hf_blank_token_skips_auth_header(tmp_path):
     with (
         patch("app.downloaders.hf.HfApi") as MockApi,
         patch(
             "app.downloaders.hf.hf_hub_url", return_value="https://hf.co/file.bin"
         ),
-        patch("app.downloaders.hf.http_download", new_callable=AsyncMock) as http_mock,
+        patch("app.downloaders.hf.http_download", side_effect=_land_file) as http_mock,
     ):
         MockApi.return_value.list_repo_files = MagicMock(return_value=["file.bin"])
 
@@ -291,7 +303,7 @@ async def test_download_hf_blank_token_skips_auth_header():
 
         await download_hf(
             "org/model",
-            Path("/tmp/dest"),
+            tmp_path,
             endpoint="https://hf.co",
             token="   ",
             revision="main",
@@ -307,7 +319,7 @@ async def test_download_hf_blank_token_skips_auth_header():
 
 
 @pytest.mark.asyncio
-async def test_download_hf_probes_aria2_once_per_task():
+async def test_download_hf_probes_aria2_once_per_task(tmp_path):
     # Regression: availability was probed per file, so an unreachable aria2 added
     # a connect-timeout to every file. It must now be probed once and cached.
     aria2 = MagicMock()
@@ -324,14 +336,14 @@ async def test_download_hf_probes_aria2_once_per_task():
     with (
         patch("app.downloaders.hf.HfApi") as MockApi,
         patch("app.downloaders.hf.hf_hub_url", return_value="https://hf.co/f"),
-        patch("app.downloaders.hf.http_download", new_callable=AsyncMock),
+        patch("app.downloaders.hf.http_download", side_effect=_land_file),
     ):
         MockApi.return_value.list_repo_files = MagicMock(
             return_value=["a.bin", "b.bin", "c.bin"]
         )
         await download_hf(
             "org/model",
-            Path("/tmp/dest"),
+            tmp_path,
             endpoint="https://hf.co",
             token=None,
             revision="main",
@@ -957,7 +969,7 @@ async def test_aria2_progress_keeps_last_known_total(tmp_path):
         {"status": "complete", "completed_length": 100, "total_length": 100, "download_speed": 0, "error_message": ""},
     ]
     aria2 = MagicMock()
-    aria2.add_uri = AsyncMock(return_value="gid-1")
+    aria2.add_uri = AsyncMock(side_effect=_aria2_land)
     aria2.tell_status = AsyncMock(side_effect=gid_calls)
     seen: list[tuple[int, int | None]] = []
 
@@ -1330,3 +1342,97 @@ async def test_ollama_pull_success_closes_progress_at_total():
         await download_ollama("llama3.2", "http://ollama:11434", on_progress, on_log)
 
     assert seen[-1] == (1500, 1500)
+
+
+def _aria2_completes(writes: bool):
+    """aria2 double: reports ``complete``; ``writes`` decides whether the file lands
+    where *this* process looks (False = another container's filesystem)."""
+    aria2 = MagicMock()
+    aria2.is_available = AsyncMock(return_value=True)
+
+    async def add_uri(uris, out_dir, out_name, connections, **kw):
+        if writes:
+            Path(out_dir, out_name).write_bytes(b"0123456789")
+        return "gid-1"
+
+    aria2.add_uri = AsyncMock(side_effect=add_uri)
+    aria2.tell_status = AsyncMock(
+        return_value={"status": "complete", "completed_length": 10,
+                      "total_length": 10, "download_speed": 0, "error_message": ""}
+    )
+    aria2.force_remove = AsyncMock()
+    return aria2
+
+
+@pytest.mark.asyncio
+async def test_aria2_complete_without_local_file_raises(tmp_path):
+    """aria2 写到别的文件系统（挂载路径不一致）时不能当作成功。"""
+    from app.downloaders.hf import Aria2OutputMissing
+
+    async def on_progress(d, t, s):
+        pass
+
+    with pytest.raises(Aria2OutputMissing, match="MODEL_ROOT"):
+        await _download_with_aria2(
+            "https://hf.co/f", tmp_path / "f.bin", _aria2_completes(False), 4, on_progress
+        )
+
+
+@pytest.mark.asyncio
+async def test_download_hf_lands_files_over_http_when_aria2_writes_elsewhere(tmp_path):
+    """首个文件发现 aria2 写错位置后：该文件走 HTTP，后续文件不再交给 aria2。"""
+    aria2 = _aria2_completes(False)
+    logs: list[str] = []
+
+    async def fake_http(url, dest, **kw):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"x")
+
+    with (
+        patch("app.downloaders.hf.HfApi") as MockApi,
+        patch("app.downloaders.hf.hf_hub_url", return_value="https://hf.co/f"),
+        patch("app.downloaders.hf.http_download", side_effect=fake_http) as http_mock,
+    ):
+        MockApi.return_value.list_repo_files = MagicMock(return_value=["a.json", "b.json"])
+        MockApi.return_value.model_info = MagicMock(side_effect=RuntimeError("offline"))
+        await _run_hf(tmp_path, aria2=aria2, logs=logs)
+
+    assert aria2.add_uri.await_count == 1
+    assert http_mock.await_count == 2
+    assert (tmp_path / "a.json").is_file() and (tmp_path / "b.json").is_file()
+    assert any("路径不一致" in m for m in logs)
+
+
+@pytest.mark.asyncio
+async def test_download_hf_fails_when_nothing_landed(tmp_path):
+    """下载器返回但文件不存在：任务必须失败，而不是报告「下载完成」。"""
+    logs: list[str] = []
+    with (
+        patch("app.downloaders.hf.HfApi") as MockApi,
+        patch("app.downloaders.hf.hf_hub_url", return_value="https://hf.co/f"),
+        patch("app.downloaders.hf.http_download", new_callable=AsyncMock),
+    ):
+        MockApi.return_value.list_repo_files = MagicMock(return_value=["model.safetensors"])
+        MockApi.return_value.model_info = MagicMock(
+            return_value=_hf_listing("model.safetensors", b"0123456789")
+        )
+        with pytest.raises(RuntimeError, match="未写入"):
+            await _run_hf(tmp_path, logs=logs)
+    assert not any("HF 下载完成" in m for m in logs)
+
+
+@pytest.mark.asyncio
+async def test_download_hf_aria2_happy_path_still_succeeds(tmp_path):
+    aria2 = _aria2_completes(True)
+    with (
+        patch("app.downloaders.hf.HfApi") as MockApi,
+        patch("app.downloaders.hf.hf_hub_url", return_value="https://hf.co/f"),
+        patch("app.downloaders.hf.http_download", new_callable=AsyncMock) as http_mock,
+    ):
+        MockApi.return_value.list_repo_files = MagicMock(return_value=["model.safetensors"])
+        MockApi.return_value.model_info = MagicMock(
+            return_value=_hf_listing("model.safetensors", b"0123456789")
+        )
+        await _run_hf(tmp_path, aria2=aria2)
+    http_mock.assert_not_awaited()
+    assert (tmp_path / "model.safetensors").read_bytes() == b"0123456789"

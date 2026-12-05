@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-%E2%89%A53.11-blue)](backend/pyproject.toml)
-[![Release](https://img.shields.io/badge/release-v0.4.6-green)](https://github.com/sreyun/dlmodel/tags)
+[![Release](https://img.shields.io/badge/release-v0.4.7-green)](https://github.com/sreyun/dlmodel/tags)
 [![CI](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml/badge.svg)](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml)
 [![Image](https://img.shields.io/badge/image-Huawei%20SWR-orange)](#デプロイとイメージ)
 
@@ -34,7 +34,7 @@ Linux / macOS / Windows 対応。
 git clone https://github.com/sreyun/dlmodel.git
 cd dlmodel
 
-# 2. 設定（重要：強い ADMIN_TOKEN を設定）
+# 2. 設定（重要：.env で ADMIN_USERNAME と強い ADMIN_PASSWORD を設定）
 cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 python -c "import secrets; print(secrets.token_urlsafe(32))"   # 強いトークンを生成して .env に記載
 
@@ -42,13 +42,13 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"   # 強いトーク
 #    docker login swr.cn-east-3.myhuaweicloud.com を実行）
 docker compose up -d
 
-# 4. ブラウザで ADMIN_TOKEN を貼り付けてログイン
+# 4. ブラウザで ADMIN_USERNAME / ADMIN_PASSWORD でログイン
 #    http://<サーバーIP>:8080
 ```
 
 ログイン後、ダウンロードタスクを作成（ソース `auto`、ターゲット `vLLM`）。完了するとタスクカードに保存パスが表示され（モデルライブラリページでも確認可）、vLLM / Ollama でそのままロードできます。
 
-> ⚠️ **セキュリティ**：既定では `0.0.0.0:8080` にバインドされます。公開前に必ず `.env` で十分に長いランダムな `ADMIN_TOKEN` を設定してください（12 文字未満または弱いパスワードリストに該当するトークンは**起動を拒否**します）。リバースプロキシ / HTTPS 配下に置くことを推奨します。`ARIA2_RPC_SECRET` も一意な値に変更してください。
+> ⚠️ **セキュリティ**：既定では `0.0.0.0:8080` にバインドされます。公開前に必ず `.env` で強い `ADMIN_PASSWORD` を設定してください（8 文字未満・弱いパスワード・プレースホルダーの場合は**起動を拒否**します）。リバースプロキシ / HTTPS 配下に置くことを推奨します。`ARIA2_RPC_SECRET` も一意な値に変更してください。
 
 ## アーキテクチャ
 
@@ -79,11 +79,16 @@ FastAPI ルート ── /api/downloads* /api/settings /api/models /api/services
 
 | 変数 | 既定値 | 説明 |
 |------|--------|------|
-| `ADMIN_TOKEN` | `changeme` | UI / API の Bearer トークン。**必ず変更を**。12 文字未満 or 弱いパスワードは起動拒否 |
-| `MODEL_ROOT` | `/models` | モデル重みのルート（compose: `./data/models`） |
+| `ADMIN_USERNAME` | `admin` | Web ログインのユーザー名 |
+| `ADMIN_PASSWORD` | 空 | Web ログインのパスワード（**必須**、8 文字以上。弱い値・プレースホルダーは起動拒否。変更すると全セッション失効） |
+| `SESSION_TTL_HOURS` | `168` | ログインセッションの有効期間（時間） |
+| `ADMIN_TOKEN` | 空 | 任意：スクリプト / API 用の静的 Bearer トークン（12 文字以上）。`ADMIN_PASSWORD` 未設定時はログインパスワードを兼ねる（ユーザー `admin`） |
+| `MODEL_ROOT` | `/models` | モデル重みのルート（**コンテナ内パス**、通常は変更不要） |
+| `HOST_MODEL_ROOT` | `./data/models` | モデルを保存する**ホスト側ディレクトリ**（保存先を変えるならこちら） |
 | `DATA_DIR` | `/data` | SQLite `app.db` と設定（compose: `./data/app`） |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | HF ミラーのエンドポイント |
 | `HF_TOKEN` | 空 | gated モデル用（ミラー側でトークン透過が必要） |
+| `SWR_MIRROR` | `swr.cn-east-3.myhuaweicloud.com/sreyun` | 中国国内のモデルミラー `<レジストリ>/<名前空間>`。`auto` と Ollama は同期済みモデルをここから優先取得。`off` で無効 |
 | `MODELSCOPE_API_TOKEN` | 空 | ModelScope アクセストークン |
 | `ARIA2_RPC_URL` | `http://aria2:6800/jsonrpc` | aria2 制御面アドレス |
 | `ARIA2_RPC_SECRET` | `dlmodel` | aria2 サービスと一致させること。本番では必須変更 |
@@ -120,7 +125,7 @@ FastAPI ルート ── /api/downloads* /api/settings /api/models /api/services
 
 ## API 概要
 
-`GET /api/health` を除く全エンドポイントに `Authorization: Bearer <ADMIN_TOKEN>` が必要です。
+`GET /api/health` と `POST /api/auth/login` を除く全エンドポイントに `Authorization: Bearer <トークン>`（ログインで得たセッショントークン、または `ADMIN_TOKEN`）が必要です。
 
 | メソッドとパス | 説明 |
 |----------------|------|

@@ -12,10 +12,18 @@ def optional_secret(value: str | None) -> str | None:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    admin_token: str = "changeme"
+    # Optional since username/password login: scripts / API clients only.
+    admin_token: str = ""
+    admin_username: str = "admin"
+    admin_password: str | None = None
+    session_ttl_hours: int = 168
     model_root: str = "/models"
+    host_model_root: str | None = None  # informational (compose passes it)
     data_dir: str = "/data"
     hf_endpoint: str = "https://hf-mirror.com"
+    # Domestic OCI mirror of synced HF / Ollama models (sreyun/docker-registry-mirrors).
+    # "<registry>/<namespace>"; empty or "off" disables it.
+    swr_mirror: str = "swr.cn-east-3.myhuaweicloud.com/sreyun"
     hf_token: str | None = None
     modelscope_api_token: str | None = None
     aria2_rpc_url: str = "http://aria2:6800/jsonrpc"
@@ -38,6 +46,7 @@ class Settings(BaseSettings):
     port: int = 8080
 
     @field_validator(
+        "admin_password",
         "hf_token",
         "modelscope_api_token",
         "vllm_model",

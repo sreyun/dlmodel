@@ -24,10 +24,14 @@ def _resolve_model_path(model_root: str, model_id: str) -> Path:
     parts = model_id.strip("/\\").split("/")
     if len(parts) != 3 or parts[0] != "hf":
         raise ValueError("模型 ID 无效，需为 hf/组织/仓库")
+    # "." / "" segments collapse in pathlib ("hf/./." -> MODEL_ROOT/hf): reject them
+    # so a delete can only ever hit one repo directory.
+    if any(part in ("", ".", "..") or "\\" in part for part in parts[1:]):
+        raise ValueError("拒绝路径穿越")
 
     root = Path(model_root).resolve()
     target = (root / Path(*parts)).resolve()
-    if not target.is_relative_to(root):
+    if not target.is_relative_to(root) or target.parent.parent != root / "hf":
         raise ValueError("拒绝路径穿越")
     return target
 

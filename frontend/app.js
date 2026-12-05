@@ -1,4 +1,5 @@
-const TOKEN_KEY = "dlmodel_token";
+const TOKEN_KEY = "dlmodel_token"; // session token from /api/auth/login
+const USERNAME_KEY = "dlmodel_username"; // prefill only; never the password
 // Enable the deferred Google Fonts sheet after first paint. It ships as
 // media="print" so it never blocks initial render on slow/blocked networks;
 // the CSP forbids inline onload handlers, so we flip media here.
@@ -29,7 +30,6 @@ let pollTimer = null;
 let tasksInFlight = false;
 let tasksRefreshGen = null;
 let routeGen = 0;
-let ignoreHashChange = false;
 let lastTaskFingerprint = "";
 let settingsDirty = false;
 let taskFilter = "all"; // all | active | done | issue
@@ -55,7 +55,7 @@ function setHtml(el, html) {
 
 function networkMessage(err) {
   const raw = String(err && err.message ? err.message : err || "");
-  if (!raw || raw === "Failed to fetch" || raw.includes("NetworkError") || raw.includes("fetch")) {
+  if (!raw || raw === "Failed to fetch" || raw.includes("NetworkError") || raw === "Load failed") {
     return "网络异常，请检查服务是否已启动。";
   }
   if (raw === "unauthorized") return "unauthorized";
@@ -226,7 +226,8 @@ function friendlyMessage(message, status) {
   if (lower.includes("illegal header value") && lower.includes("bearer")) {
     return "HF Token 为空或格式无效。请到「设置」填写有效 Token，或清除无效配置后重试。";
   }
-  if (lower.includes("401") || lower.includes("unauthorized")) {
+  const failed = status === "failed";
+  if (failed && (/(^|[^\d.])401([^\d.]|$)/.test(raw) || lower.includes("unauthorized"))) {
     return "鉴权失败，请检查 HF / ModelScope Token。";
   }
   if (
@@ -239,7 +240,7 @@ function friendlyMessage(message, status) {
   ) {
     return "下载链路中断（常见于国内镜像 TLS 抖动）。可点「重试」；系统会自动断点续传并重试瞬时错误。";
   }
-  if (lower.includes("not found") || raw.includes("未找到模型")) {
+  if (failed && (lower.includes("not found") || raw.includes("未找到模型"))) {
     return "未找到该模型，请确认名称与下载源是否正确。";
   }
   if (raw.includes("服务重启后重新排队") || raw.includes("下次启动后继续")) {
@@ -350,7 +351,7 @@ async function guarded(fn, opts = {}) {
   }
 }
 
-function showLogin(message) {
+function showLogin(message, prefillUser) {
   stopPoll();
   routeGen += 1;
   setNavVisible(false);
@@ -363,58 +364,75 @@ function showLogin(message) {
     <div class="login-shell">
       <div class="login-card">
         <section class="login-visual">
-          <div class="eyebrow" style="background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.18);color:#fff;">LOCAL MODEL OPS</div>
+          <div class="eyebrow" style="background:rgba(255,255,255,.12);color:#fff;">LOCAL MODEL OPS</div>
           <h1>本机模型中心</h1>
           <p>一站完成模型下载、目录管理，并挂接 vLLM / Ollama。针对国内网络做了镜像与加速默认配置。</p>
           <ul>
-            <li>只填模型名，自动选择魔搭 / HF 镜像</li>
+            <li>只填模型名，自动选择国内镜像 / 魔搭 / HF 镜像</li>
             <li>任务进度、速度、ETA 一眼可见</li>
             <li>管理端与推理服务可分离部署</li>
           </ul>
         </section>
         <section class="login-form-pane">
           <h2>管理员登录</h2>
-          <p class="lead">使用环境变量 <span class="mono">ADMIN_TOKEN</span>。令牌仅保存在本浏览器。</p>
+          <p class="lead">使用 <span class="mono">.env</span> 中配置的用户名与密码登录（默认用户名 <span class="mono">admin</span>）。</p>
           ${flash("error", message)}
           <form id="login-form">
             <label class="field">
-              <span>管理员令牌</span>
-              <input id="login-token" name="token" type="password" autocomplete="off" required placeholder="请输入 ADMIN_TOKEN">
+              <span>用户名</span>
+              <input id="login-username" name="username" type="text" autocomplete="username" required maxlength="128" value="${esc(prefillUser || localStorage.getItem(USERNAME_KEY) || "admin")}">
+            </label>
+            <label class="field">
+              <span>密码</span>
+              <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="512" placeholder="请输入密码">
             </label>
             <div class="actions mt">
-              <button class="primary" id="login-submit" type="submit">进入控制台</button>
-              <button type="button" id="toggle-token" class="ghost">显示</button>
+              <button class="primary" id="login-submit" type="submit">登录</button>
+              <button type="button" id="toggle-token" class="ghost" aria-controls="login-password">显示密码</button>
             </div>
+            <p class="hint mt">未设置 <span class="mono">ADMIN_PASSWORD</span> 的旧部署：密码填 <span class="mono">ADMIN_TOKEN</span>。</p>
           </form>
         </section>
       </div>
     </div>`,
   );
-  const tokenInput = $("login-token");
-  if (tokenInput) tokenInput.focus();
+  const userInput = $("login-username");
+  const tokenInput = $("login-password");
+  if (userInput && !userInput.value) userInput.focus();
+  else if (tokenInput) tokenInput.focus();
   const toggle = $("toggle-token");
   if (toggle && tokenInput) {
     toggle.addEventListener("click", () => {
       const show = tokenInput.type === "password";
       tokenInput.type = show ? "text" : "password";
-      toggle.textContent = show ? "隐藏" : "显示";
+      toggle.textContent = show ? "隐藏密码" : "显示密码";
     });
   }
   const form = $("login-form");
   if (!form) return;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const input = $("login-token");
+    const user = $("login-username");
+    const pass = $("login-password");
     const submit = $("login-submit");
-    if (!input) return;
-    localStorage.setItem(TOKEN_KEY, input.value.trim());
-    setBusy(submit, true, "验证中…");
+    if (!user || !pass || (submit && submit.disabled)) return;
+    const username = user.value.trim();
+    setBusy(submit, true, "登录中…");
     try {
-      await apiJson("/api/auth/verify", { method: "POST" });
+      localStorage.removeItem(TOKEN_KEY);
+      const session = await apiJson("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password: pass.value }),
+      });
+      localStorage.setItem(TOKEN_KEY, session.token);
+      localStorage.setItem(USERNAME_KEY, username);
       await showApp();
     } catch (err) {
       localStorage.removeItem(TOKEN_KEY);
-      showLogin(err.message === "unauthorized" ? "令牌无效，请重试" : networkMessage(err));
+      showLogin(
+        err.message === "unauthorized" ? "用户名或密码错误，请重试" : networkMessage(err),
+        username,
+      );
     }
   });
 }
@@ -425,13 +443,20 @@ async function verifySession() {
   try {
     await apiJson("/api/auth/verify", { method: "POST" });
     return true;
-  } catch {
-    localStorage.removeItem(TOKEN_KEY);
-    return false;
+  } catch (err) {
+    // Only a real 401 invalidates the token; a restarting backend must not log
+    // the admin out (pages show their own network errors).
+    if (err && err.message === "unauthorized") {
+      localStorage.removeItem(TOKEN_KEY);
+      return false;
+    }
+    return true;
   }
 }
 
 function renderDownload(gen) {
+  // Declared first: updateHint() reads it and runs during initial render.
+  let submitting = false;
   const root = appRoot();
   if (!root) return;
   setHtml(
@@ -439,7 +464,7 @@ function renderDownload(gen) {
     `
     ${pageHead(
       "下载模型",
-      "填写模型名即可；推荐「自动」源（优先魔搭，失败回落 HF 镜像）。",
+      "填写模型名即可；推荐「自动」源（已同步的模型走国内镜像，其次魔搭，最后 HF 镜像）。",
       btnLink("#/tasks", "查看任务"),
     )}
     <div id="dl-msg" aria-live="polite"></div>
@@ -460,7 +485,7 @@ function renderDownload(gen) {
             <fieldset class="choice-set">
               <legend>下载源</legend>
               <div class="choice-grid" id="source-choices">
-                <label class="choice"><input type="radio" name="source" value="auto" checked><strong>自动</strong><span>优先魔搭，回落 HF 镜像</span></label>
+                <label class="choice"><input type="radio" name="source" value="auto" checked><strong>自动</strong><span>国内镜像优先，再魔搭 / HF 镜像</span></label>
                 <label class="choice"><input type="radio" name="source" value="modelscope"><strong>ModelScope</strong><span>魔搭社区直连</span></label>
                 <label class="choice"><input type="radio" name="source" value="huggingface"><strong>Hugging Face</strong><span>走国内镜像加速</span></label>
                 <label class="choice"><input type="radio" name="source" value="ollama"><strong>Ollama</strong><span>官方库 pull</span></label>
@@ -551,7 +576,7 @@ function renderDownload(gen) {
       warn.hidden = !warning;
       warn.textContent = warning;
     }
-    if (submit) submit.disabled = Boolean(warning);
+    if (submit && !submitting) submit.disabled = Boolean(warning);
     writeDraft();
   };
 
@@ -583,7 +608,7 @@ function renderDownload(gen) {
     const nameEl = $("name");
     const revisionEl = $("revision");
     const submit = $("dl-submit");
-    if (!nameEl || (submit && submit.disabled)) return;
+    if (!nameEl || submitting || (submit && submit.disabled)) return;
     const body = {
       name: nameEl.value.trim(),
       source: selected("source"),
@@ -591,7 +616,9 @@ function renderDownload(gen) {
     };
     const revision = revisionEl ? revisionEl.value.trim() : "";
     if (revision) body.revision = revision;
+    submitting = true;
     setBusy(submit, true, "提交中…");
+    try {
     await guarded(
       async () => {
         const created = await apiJson("/api/downloads", {
@@ -605,7 +632,10 @@ function renderDownload(gen) {
       },
       { gen, page: "download", flashId: "dl-msg" },
     );
-    if (stillOn("download", gen)) setBusy(submit, false);
+    } finally {
+      submitting = false;
+      if (stillOn("download", gen)) setBusy(submit, false);
+    }
   });
 }
 
@@ -698,10 +728,10 @@ function taskCard(task) {
         </div>
       </div>
       <div class="task-actions">
-        ${canPause ? `<button type="button" data-act="pause" data-id="${esc(task.id)}" title="暂停下载（保留进度，可恢复）">暂停</button>` : ""}
-        ${canResume ? `<button type="button" class="primary" data-act="resume" data-id="${esc(task.id)}" title="恢复下载">继续</button>` : ""}
-        ${canCancel ? `<button type="button" data-act="cancel" data-id="${esc(task.id)}" title="取消下载">取消</button>` : ""}
-        ${canRetry ? `<button type="button" class="primary" data-act="retry" data-id="${esc(task.id)}" title="重新加入队列">重试</button>` : ""}
+        ${canPause ? `<button type="button" data-act="pause" data-id="${esc(task.id)}" ${pendingActs.has(`pause:${task.id}`) ? "disabled" : ""} title="暂停下载（保留进度，可恢复）">暂停</button>` : ""}
+        ${canResume ? `<button type="button" class="primary" data-act="resume" data-id="${esc(task.id)}" ${pendingActs.has(`resume:${task.id}`) ? "disabled" : ""} title="恢复下载">继续</button>` : ""}
+        ${canCancel ? `<button type="button" data-act="cancel" data-id="${esc(task.id)}" ${pendingActs.has(`cancel:${task.id}`) ? "disabled" : ""} title="取消下载">取消</button>` : ""}
+        ${canRetry ? `<button type="button" class="primary" data-act="retry" data-id="${esc(task.id)}" ${pendingActs.has(`retry:${task.id}`) ? "disabled" : ""} title="重新加入队列">重试</button>` : ""}
         ${canDelete ? `<button type="button" class="danger" data-act="delete" data-id="${esc(task.id)}" data-name="${esc(task.name)}" title="删除任务记录（不删模型文件）">删除</button>` : ""}
       </div>
     </div>
@@ -740,10 +770,15 @@ function renderTaskFilterBar(counts) {
   return items
     .map(
       ([key, label, n]) =>
-        `<button type="button" class="filter-chip ${taskFilter === key ? "active" : ""}" data-filter="${key}">${label}<span class="count">${n}</span></button>`,
+        `<button type="button" class="filter-chip ${taskFilter === key ? "active" : ""}" data-filter="${key}" aria-pressed="${taskFilter === key}">${label}<span class="count">${n}</span></button>`,
     )
     .join("");
 }
+
+// "act:id" of task actions whose POST is in flight. The list repaints every
+// second while downloads run; without this a fresh, enabled button would let the
+// same action be sent again mid-request.
+const pendingActs = new Set();
 
 function paintTaskList(tasks) {
   const body = $("task-list");
@@ -786,8 +821,8 @@ async function refreshTasks(gen) {
       setHtml(
         stats,
         `
-        <button type="button" class="stat clickable ${taskFilter === "active" ? "selected" : ""}" data-filter="active"><div class="label">进行中</div><div class="value accent">${counts.running}</div></button>
-        <button type="button" class="stat clickable" data-filter="active"><div class="label">排队中</div><div class="value">${counts.queued}</div></button>
+        <button type="button" class="stat clickable ${taskFilter === "active" ? "selected" : ""}" data-filter="active"><div class="label">进行中</div><div class="value accent">${counts.running + counts.queued + counts.paused}</div></button>
+        <div class="stat"><div class="label">排队中</div><div class="value">${counts.queued}</div></div>
         <button type="button" class="stat clickable ${taskFilter === "paused" ? "selected" : ""}" data-filter="paused"><div class="label">已暂停</div><div class="value">${counts.paused}</div></button>
         <button type="button" class="stat clickable ${taskFilter === "done" ? "selected" : ""}" data-filter="done"><div class="label">已完成</div><div class="value ok">${counts.completed}</div></button>
         <button type="button" class="stat clickable ${taskFilter === "issue" ? "selected" : ""}" data-filter="issue"><div class="label">失败 / 取消</div><div class="value danger">${counts.failed + counts.cancelled}</div></button>
@@ -834,7 +869,11 @@ async function refreshTasks(gen) {
       return;
     }
     if (!stillOn("tasks", myGen)) return;
-    showFlash("task-error", "error", msg);
+    // Keep polling so the page recovers once the backend is back (the timer was
+    // only armed on success), and don't re-announce an unchanged alert each tick.
+    if (pollTimer == null) pollTimer = setInterval(() => refreshTasks(myGen), 4000);
+    const box = $("task-error");
+    if (!box || !box.textContent.includes(msg)) showFlash("task-error", "error", msg);
   } finally {
     tasksInFlight = false;
     const pendingGen = tasksRefreshGen;
@@ -853,7 +892,7 @@ function renderTasks(gen) {
   tasksRefreshGen = null;
   try {
     const savedFilter = sessionStorage.getItem(TASK_FILTER_KEY);
-    if (savedFilter && ["all", "active", "done", "issue"].includes(savedFilter)) {
+    if (savedFilter && ["all", "active", "paused", "done", "issue"].includes(savedFilter)) {
       taskFilter = savedFilter;
     }
   } catch {
@@ -875,13 +914,13 @@ function renderTasks(gen) {
     <div id="task-error" aria-live="polite">${pending ? flash("ok", pending) : ""}</div>
     <div class="stats" id="task-stats"></div>
     <div class="task-toolbar">
-      <div class="filter-bar" id="task-filters" role="tablist" aria-label="任务筛选"></div>
+      <div class="filter-bar" id="task-filters" role="group" aria-label="任务筛选"></div>
       <div class="toolbar-right">
         <p class="task-updated" id="task-updated">正在同步…</p>
         <button type="button" id="clear-completed" class="ghost" disabled>清除已完成</button>
       </div>
     </div>
-    <div id="task-list" class="task-list" aria-live="polite">
+    <div id="task-list" class="task-list">
       <div class="empty"><div class="skeleton" style="width:40%;margin:0 auto 10px;"></div>加载中…</div>
     </div>`,
   );
@@ -964,9 +1003,6 @@ function renderTasks(gen) {
       if (act === "cancel") {
         if (!confirm("确认取消该下载任务？进行中的传输将被中断。")) return;
       }
-      if (act === "pause") {
-        if (!confirm("确认暂停该下载任务？已下载进度会保留，可随时继续。")) return;
-      }
       if (act === "delete") {
         const name = btn.getAttribute("data-name") || id;
         if (!confirm(`确认删除任务「${name}」？\n仅删除任务记录，不会删除已下载的模型文件。`)) return;
@@ -998,6 +1034,9 @@ function renderTasks(gen) {
             : act === "resume"
               ? "恢复中…"
               : "重试中…";
+      const pendingKey = `${act}:${id}`;
+      if (pendingActs.has(pendingKey)) return;
+      pendingActs.add(pendingKey);
       setBusy(btn, true, busyText);
       try {
         await guarded(
@@ -1011,8 +1050,13 @@ function renderTasks(gen) {
           { gen, page: "tasks", flashId: "task-error" },
         );
       } finally {
-        if (stillOn("tasks", gen) && document.body.contains(btn)) {
-          setBusy(btn, false);
+        pendingActs.delete(pendingKey);
+        if (stillOn("tasks", gen)) {
+          if (document.body.contains(btn)) setBusy(btn, false);
+          // A repaint during the request baked "disabled" into a fresh button;
+          // force one more repaint so a failed action does not leave it stuck.
+          lastTaskFingerprint = "";
+          refreshTasks(gen);
         }
       }
     });
@@ -1074,7 +1118,7 @@ function renderLibrary(gen) {
       `${btnLink("#/download", "去下载", true)}<button type="button" id="lib-refresh">刷新</button>`,
     )}
     <div id="lib-msg" aria-live="polite"></div>
-    <div id="lib-stats" class="stats" style="grid-template-columns:repeat(2,minmax(0,1fr));">
+    <div id="lib-stats" class="stats">
       <div class="stat"><div class="label">模型数量</div><div class="value">—</div></div>
       <div class="stat"><div class="label">总占用</div><div class="value">—</div></div>
     </div>
@@ -1136,15 +1180,19 @@ function renderLibrary(gen) {
       const name = btn.getAttribute("data-name") || id;
       if (!confirm(`确认删除「${name}」？\n${id}\n此操作不可恢复。`)) return;
       setBusy(btn, true, "删除中…");
-      await guarded(
-        async () => {
-          await apiJson(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" });
-          if (!stillOn("library", gen)) return;
-          showFlash("lib-msg", "ok", `已删除 ${name}`);
-          await load();
-        },
-        { gen, page: "library", flashId: "lib-msg" },
-      );
+      try {
+        await guarded(
+          async () => {
+            await apiJson(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+            if (!stillOn("library", gen)) return;
+            showFlash("lib-msg", "ok", `已删除 ${name}`);
+            await load();
+          },
+          { gen, page: "library", flashId: "lib-msg" },
+        );
+      } finally {
+        if (document.body.contains(btn)) setBusy(btn, false);
+      }
     });
   }
 
@@ -1156,7 +1204,9 @@ function healthChip(health, loading = false) {
   if (!health) return `<span class="chip">状态未知</span>`;
   return health.ok
     ? `<span class="chip ok">已连接 · ${esc(health.detail || "正常")}</span>`
-    : `<span class="chip down">不可达 · ${esc(health.detail || "请检查地址")}</span>`;
+    : `<span class="chip down">不可达 · ${esc(
+        health.detail && health.detail !== "不可达" ? health.detail : "请检查服务地址",
+      )}</span>`;
 }
 
 function renderServices(gen) {
@@ -1176,7 +1226,7 @@ function renderServices(gen) {
           <div id="ollama-health">${healthChip(null, true)}</div>
         </div>
         <div class="service-body">
-          <form id="ollama-pull" class="actions">
+          <form id="ollama-pull" class="actions field-row">
             <label class="field" style="flex:1;min-width:160px;margin:0;">
               <span>模型名称</span>
               <input id="ollama-name" placeholder="llama3.2" required>
@@ -1209,7 +1259,7 @@ function renderServices(gen) {
               <span>端口</span>
               <input id="vllm-port" type="number" value="8000" min="1" max="65535" required>
             </label>
-            <div class="actions" style="align-items:end;">
+            <div class="actions field-row">
               <button class="primary" id="vllm-submit" type="submit">生成命令</button>
               <button type="button" id="copy-cmd" disabled>复制</button>
               <button type="button" id="vllm-refresh">刷新状态</button>
@@ -1239,7 +1289,17 @@ function renderServices(gen) {
     setHtml($("ollama-health"), healthChip(null, true));
     await guarded(
       async () => {
-        const health = await apiJson("/api/services/ollama/health");
+        let health;
+        try {
+          health = await apiJson("/api/services/ollama/health");
+        } catch (err) {
+          // Without this the chip and model list stayed on "检查中 / 加载中" forever.
+          if (stillOn("services", gen)) {
+            setHtml($("ollama-health"), healthChip({ ok: false, detail: "无法获取状态" }));
+            setHtml($("ollama-models"), `<div class="empty">${esc(networkMessage(err))}</div>`);
+          }
+          throw err;
+        }
         if (!stillOn("services", gen)) return;
         setHtml($("ollama-health"), healthChip(health));
         try {
@@ -1269,7 +1329,15 @@ function renderServices(gen) {
     setHtml($("vllm-health"), healthChip(null, true));
     await guarded(
       async () => {
-        const health = await apiJson("/api/services/vllm/health");
+        let health;
+        try {
+          health = await apiJson("/api/services/vllm/health");
+        } catch (err) {
+          if (stillOn("services", gen)) {
+            setHtml($("vllm-health"), healthChip({ ok: false, detail: "无法获取状态" }));
+          }
+          throw err;
+        }
         if (!stillOn("services", gen)) return;
         setHtml($("vllm-health"), healthChip(health));
       },
@@ -1606,9 +1674,12 @@ function renderSettings(gen) {
           const parts = Object.entries(result.results || {}).map(
             ([ch, status]) => `${ch}: ${status}`,
           );
+          const bad = Object.values(result.results || {}).filter(
+            (status) => status !== "ok" && status !== "未配置",
+          );
           showFlash(
             "set-msg",
-            "ok",
+            bad.length ? "error" : "ok",
             parts.length
               ? `测试已发送（${parts.join("；")}）。若使用了表单中的新 Webhook，请记得点「保存设置」。`
               : "测试已发送",
@@ -1740,9 +1811,9 @@ const VIEWS = {
 function route() {
   if (settingsDirty && currentPage() !== "settings") {
     if (!confirm("设置尚未保存，确定离开？")) {
-      ignoreHashChange = true;
-      location.hash = "#/settings";
-      ignoreHashChange = false;
+      // replaceState fires no hashchange: assigning location.hash re-entered
+      // route() asynchronously and re-rendered (wiping) the unsaved form.
+      history.replaceState(null, "", "#/settings");
       return;
     }
     settingsDirty = false;
@@ -1750,11 +1821,7 @@ function route() {
   stopPoll();
   const page = currentPage();
   const wanted = `#/${page}`;
-  if (location.hash !== wanted) {
-    ignoreHashChange = true;
-    location.hash = wanted;
-    ignoreHashChange = false;
-  }
+  if (location.hash !== wanted) history.replaceState(null, "", wanted);
   const gen = ++routeGen;
   markActiveNav(page);
   const view = VIEWS[page];
@@ -1771,8 +1838,14 @@ async function showApp() {
 async function boot() {
   const signout = $("signout");
   if (signout) {
-    signout.addEventListener("click", () => {
-      if (!confirm("确认退出登录？")) return;
+    signout.addEventListener("click", async () => {
+      if (!confirm("确认退出登录？所有已登录的浏览器都会一并退出。")) return;
+      try {
+        // Server-side logout revokes the session even if a copy of it leaked.
+        await api("/api/auth/logout", { method: "POST" });
+      } catch {
+        /* offline / already invalid: still drop the local session */
+      }
       localStorage.removeItem(TOKEN_KEY);
       showLogin();
     });
@@ -1787,7 +1860,6 @@ async function boot() {
     });
   }
   window.addEventListener("hashchange", () => {
-    if (ignoreHashChange) return;
     if ($("nav") && $("nav").hidden) return;
     route();
   });

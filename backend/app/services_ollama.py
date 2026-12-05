@@ -32,6 +32,9 @@ async def ollama_list_models(base_url: str) -> list[dict]:
             resp = await client.get(url, timeout=10.0)
             resp.raise_for_status()
             data = resp.json()
-            return data.get("models", [])
     except httpx.HTTPError as exc:
         raise RuntimeError(_friendly_http_error(exc)) from exc
+    except ValueError as exc:  # not JSON: wrong address or a proxy error page
+        raise RuntimeError("响应不是有效的 JSON，请检查 Ollama 地址") from exc
+    models = data.get("models") if isinstance(data, dict) else None
+    return models if isinstance(models, list) else []

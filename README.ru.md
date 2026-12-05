@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-%E2%89%A53.11-blue)](backend/pyproject.toml)
-[![Release](https://img.shields.io/badge/release-v0.4.6-green)](https://github.com/sreyun/dlmodel/tags)
+[![Release](https://img.shields.io/badge/release-v0.4.7-green)](https://github.com/sreyun/dlmodel/tags)
 [![CI](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml/badge.svg)](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml)
 [![Image](https://img.shields.io/badge/image-Huawei%20SWR-orange)](#развёртывание-и-образы)
 
@@ -34,7 +34,7 @@
 git clone https://github.com/sreyun/dlmodel.git
 cd dlmodel
 
-# 2. Настройка (ключевой шаг: задайте стойкий ADMIN_TOKEN)
+# 2. Настройка (ключевой шаг: задайте ADMIN_USERNAME и стойкий ADMIN_PASSWORD в .env)
 cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 python -c "import secrets; print(secrets.token_urlsafe(32))"   # сгенерируйте токен и запишите в .env
 
@@ -42,13 +42,13 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"   # сгенери�
 #    если ваша организация SWR приватная — сначала docker login swr.cn-east-3.myhuaweicloud.com)
 docker compose up -d
 
-# 4. Откройте браузер и войдите по ADMIN_TOKEN
+# 4. Откройте браузер и войдите по ADMIN_USERNAME / ADMIN_PASSWORD
 #    http://<ip-сервера>:8080
 ```
 
 После входа создайте задачу загрузки (источник `auto`, цель `vLLM`); по завершении путь к файлам отображается в карточке задачи (и на странице библиотеки моделей) — его можно передать в vLLM / Ollama.
 
-> ⚠️ **Безопасность**: по умолчанию web-интерфейс слушает `0.0.0.0:8080`. Перед выходом в публичную сеть обязательно задайте длинный случайный `ADMIN_TOKEN` в `.env` (токен короче 12 символов или из списка слабых **запретит запуск сервиса**) и поставьте приложение за обратный прокси / HTTPS. `ARIA2_RPC_SECRET` также замените на уникальное значение.
+> ⚠️ **Безопасность**: по умолчанию web-интерфейс слушает `0.0.0.0:8080`. Перед выходом в публичную сеть обязательно задайте стойкий `ADMIN_PASSWORD` в `.env` (короче 8 символов, из списка слабых или шаблонное значение **запретит запуск сервиса**) и поставьте приложение за обратный прокси / HTTPS. `ARIA2_RPC_SECRET` также замените на уникальное значение.
 
 ## Архитектура
 
@@ -79,11 +79,16 @@ docker compose up -d
 
 | Переменная | По умолчанию | Описание |
 |------------|--------------|----------|
-| `ADMIN_TOKEN` | `changeme` | Bearer-токен UI / API — **обязательно замените**; <12 символов или слабый → запуск запрещён |
-| `MODEL_ROOT` | `/models` | Корень весов моделей (compose: `./data/models`) |
+| `ADMIN_USERNAME` | `admin` | Имя пользователя для входа в web-интерфейс |
+| `ADMIN_PASSWORD` | пусто | Пароль для входа, **обязателен** (≥ 8 символов; слабый / шаблонный → запуск запрещён); смена пароля завершает все сессии |
+| `SESSION_TTL_HOURS` | `168` | Срок жизни сессии (часы) |
+| `ADMIN_TOKEN` | пусто | Необязательно: статический Bearer-токен для скриптов / API (≥ 12 случайных символов); без `ADMIN_PASSWORD` служит паролем для входа (пользователь `admin`) |
+| `MODEL_ROOT` | `/models` | Корень весов моделей — **путь внутри контейнера**, обычно не меняется |
+| `HOST_MODEL_ROOT` | `./data/models` | **Каталог на хосте** для моделей — меняйте его, а не `MODEL_ROOT` |
 | `DATA_DIR` | `/data` | SQLite `app.db` и настройки (compose: `./data/app`) |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | Адрес зеркала HF |
 | `HF_TOKEN` | пусто | Для gated-моделей (зеркало должно поддерживать проброс токена) |
+| `SWR_MIRROR` | `swr.cn-east-3.myhuaweicloud.com/sreyun` | Зеркало моделей в Китае `<реестр>/<пространство>`; `auto` и Ollama сначала берут синхронизированные модели отсюда; `off` — отключить |
 | `MODELSCOPE_API_TOKEN` | пусто | Токен ModelScope |
 | `ARIA2_RPC_URL` | `http://aria2:6800/jsonrpc` | Адрес RPC-панели aria2 |
 | `ARIA2_RPC_SECRET` | `dlmodel` | Должен совпадать с сервисом aria2; в проде обязательно заменить |
@@ -120,7 +125,7 @@ docker compose up -d
 
 ## Обзор API
 
-Все конечные точки, кроме `GET /api/health`, требуют `Authorization: Bearer <ADMIN_TOKEN>`.
+Все конечные точки, кроме `GET /api/health` и `POST /api/auth/login`, требуют `Authorization: Bearer <токен>` (токен сессии, выданный при входе, или `ADMIN_TOKEN`).
 
 | Метод и путь | Описание |
 |--------------|----------|

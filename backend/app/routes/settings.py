@@ -161,6 +161,10 @@ def _validate_url(key: str, value: str) -> None:
         addr = ip_address(host)
     except ValueError:
         return
+    # ::ffff:169.254.169.254 is the metadata address in IPv6 clothing.
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
     for network in _BLOCKED_NETWORKS:
         if addr in network:
             raise HTTPException(status_code=400, detail=f"{key} 地址不被允许")

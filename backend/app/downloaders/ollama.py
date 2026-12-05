@@ -62,6 +62,7 @@ async def download_ollama(
 
     layers: dict[str, dict[str, int]] = {}
     sample = {"ts": 0.0, "done": 0}
+    saw_success = False
 
     async def report() -> None:
         done = sum(item["completed"] for item in layers.values())
@@ -113,8 +114,13 @@ async def download_ollama(
                     for item in layers.values():
                         item["completed"] = item["total"]
                     await report()
+                    saw_success = True
                     break
                 if "error" in data:
                     raise RuntimeError(data["error"])
 
+    if not saw_success:
+        # The stream closed early (Ollama restarted, proxy timeout): reporting
+        # "completed" here would leave a model that is not actually there.
+        raise RuntimeError("Ollama 拉取中断：未收到完成确认，请重试")
     await on_log(f"Ollama 拉取完成：{name}")

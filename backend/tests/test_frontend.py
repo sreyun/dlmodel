@@ -58,7 +58,10 @@ def test_spa_assets_use_token_and_task_poll(monkeypatch, tmp_path):
         assert 'task.status === "queued"' in js.text
         assert "stillOn" in js.text
         assert "set-msg" in js.text
-        assert "login-token" in js.text
+        # 用户名密码登录：换取会话令牌后仍走 Bearer
+        assert "login-username" in js.text
+        assert "login-password" in js.text
+        assert "/api/auth/login" in js.text
         assert "task-list" in js.text
         assert "progress-fill" in js.text
         assert "taskCard" in js.text

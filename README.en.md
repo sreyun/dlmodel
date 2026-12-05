@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-%E2%89%A53.11-blue)](backend/pyproject.toml)
-[![Release](https://img.shields.io/badge/release-v0.4.6-green)](https://github.com/sreyun/dlmodel/tags)
+[![Release](https://img.shields.io/badge/release-v0.4.7-green)](https://github.com/sreyun/dlmodel/tags)
 [![CI](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml/badge.svg)](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml)
 [![Image](https://img.shields.io/badge/image-Huawei%20SWR-orange)](#deployment--images)
 
@@ -20,7 +20,7 @@
 - ⏸️ **Pause / resume / interrupted downloads** — `paused` is a first-class state: a graceful stop of the network stream, not a cancel; the task record, progress, downloaded files, resume checkpoints and logs are kept, and resuming continues from the breakpoint (aria2 `continue` / HTTP `Range` / SDK `.temp` / Ollama server-side cache)
 - 📊 **Download queue** — concurrent tasks (1–8), multi-connection per file, progress / speed / ETA (the total size is derived from each source's metadata; when it cannot be derived the UI says so instead of showing a fake percentage), retry on failure, exponential-backoff retries for transient TLS/network errors
 - 🛡️ **Graceful restart** — on shutdown all `queued` / `running` tasks are parked in SQLite and automatically re-queued on next start; upgrades and restarts never lose tasks
-- 🔑 **Bearer token auth** — constant-time comparison + startup gate (a too-short or weak-password token refuses to boot) + rate limiting on failed auth (429)
+- 🔑 **Username / password login** — issues expiring session tokens (7 days by default; changing the password signs everyone out); constant-time comparison + startup gate (weak or placeholder credentials refuse to boot) + rate limiting on failed auth (429); optional static `ADMIN_TOKEN` for scripts / API
 - 🤖 **Inference integration** — one-command Compose profiles for Ollama / vLLM; the UI generates a vLLM launch command from the downloaded model path (path + port, shell-safe quoting); model library scanning and Ollama local model list / pull
 - 📱 **Chat-bot notifications** — DingTalk / Feishu (Lark) / WeCom group robots with per-event toggles, outbound host allowlist validation and masked token echo
 - 🗃️ **Zero external dependencies** — tasks and settings persist in SQLite (WAL); `docker compose up -d` is a complete deployment — no database, message queue or Node build chain
@@ -36,7 +36,7 @@ Works on Linux / macOS / Windows.
 git clone https://github.com/sreyun/dlmodel.git
 cd dlmodel
 
-# 2. Configure (key step: set a strong ADMIN_TOKEN)
+# 2. Configure (key step: set ADMIN_USERNAME and a strong ADMIN_PASSWORD in .env)
 cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 python -c "import secrets; print(secrets.token_urlsafe(32))"   # generate a strong token, put it in .env
 
@@ -44,13 +44,23 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"   # generate a stro
 #    docker login swr.cn-east-3.myhuaweicloud.com first)
 docker compose up -d
 
-# 4. Open the browser and log in with ADMIN_TOKEN
+# 4. Open the browser and log in with ADMIN_USERNAME / ADMIN_PASSWORD
 #    http://<server-ip>:8080
 ```
 
 Create a download task (source `auto`, target `vLLM`); once it completes, the on-disk path is shown on the task card (also under the Models page) and can be loaded by vLLM / Ollama directly.
 
-> ⚠️ **Security**: the web UI binds `0.0.0.0:8080` by default. Before exposing it publicly, set a long random `ADMIN_TOKEN` in `.env` (tokens shorter than 12 characters or on the weak-password list make the service **refuse to start**), and put it behind a reverse proxy / HTTPS. Change `ARIA2_RPC_SECRET` to a unique value as well.
+### Verify the installation
+
+```bash
+docker compose ps                                  # web should be healthy, aria2 running
+curl -fsS http://127.0.0.1:8080/api/health         # {"ok": true, ...}
+docker compose logs web | grep -iE "warning|error" # no MODEL_ROOT / ARIA2_RPC_SECRET warnings
+```
+
+Download a small model (e.g. `Qwen/Qwen3-0.6B`) end to end: when it completes, its weights must be visible on the host under `./data/models/hf/Qwen/Qwen3-0.6B/` (or under your `HOST_MODEL_ROOT`).
+
+> ⚠️ **Security**: the web UI binds `0.0.0.0:8080` by default. Before exposing it publicly, set a strong `ADMIN_PASSWORD` in `.env` (shorter than 8 characters, on the weak-password list or still the example placeholder makes the service **refuse to start**), and put it behind a reverse proxy / HTTPS (passwords and session tokens travel in clear over plain HTTP). Change `ARIA2_RPC_SECRET` to a unique value as well.
 
 ## Architecture
 
@@ -81,11 +91,16 @@ All configuration is provided via `.env` in the repository root (defaults in par
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ADMIN_TOKEN` | `changeme` | Bearer token for UI / API — **must be changed**; <12 chars or weak → refuses to start |
-| `MODEL_ROOT` | `/models` | Model weights root (compose: `./data/models`) |
-| `DATA_DIR` | `/data` | SQLite `app.db` and settings (compose: `./data/app`) |
+| `ADMIN_USERNAME` | `admin` | Web login username |
+| `ADMIN_PASSWORD` | empty | Web login password, **required** (≥ 8 chars; weak / placeholder refuses to start); changing it signs out every session |
+| `SESSION_TTL_HOURS` | `168` | Login session lifetime (hours) |
+| `ADMIN_TOKEN` | empty | Optional static Bearer token for scripts / API (≥ 12 random chars); without `ADMIN_PASSWORD` it is also the login password (user `admin`); a weak one is disabled once a password is set |
+| `MODEL_ROOT` | `/models` | Model weights root, a **container path**; normally leave it alone |
+| `HOST_MODEL_ROOT` | `./data/models` | **Host directory** models are saved to — change this, not `MODEL_ROOT`, to store models elsewhere |
+| `DATA_DIR` | `/data` | SQLite `app.db` and settings, a **container path** (host directory: `HOST_DATA_DIR`, default `./data/app`) |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | HF mirror endpoint |
 | `HF_TOKEN` | empty | For gated models (mirror endpoint must support token pass-through) |
+| `SWR_MIRROR` | `swr.cn-east-3.myhuaweicloud.com/sreyun` | Domestic (China) model mirror `<registry>/<namespace>`; `auto` and Ollama downloads try models synced there first; `off` disables it |
 | `MODELSCOPE_API_TOKEN` | empty | ModelScope API token |
 | `ARIA2_RPC_URL` | `http://aria2:6800/jsonrpc` | aria2 RPC endpoint |
 | `ARIA2_RPC_SECRET` | `dlmodel` | Must match the aria2 service; change in production |
@@ -116,13 +131,15 @@ All configuration is provided via `.env` in the repository root (defaults in par
 | `./data/app` | `/data` (`DATA_DIR`) | SQLite `app.db`, settings |
 | `./data/aria2` | `/config` | aria2 config, session and tracker log |
 
-Disk layout: vLLM / HF models go to `{MODEL_ROOT}/hf/<org>/<repo>/`; Ollama models go to `{MODEL_ROOT}/ollama` (mounted as `/root/.ollama` in the Ollama container). Delete task records in the UI (cleaning terminal states removes records only, never downloaded files), or clean the directories above yourself.
+> ⚠️ `MODEL_ROOT` is a container path; `HOST_MODEL_ROOT` is the host directory. To store models in `/mnt/big/models`, set `HOST_MODEL_ROOT=/mnt/big/models` (keep `MODEL_ROOT=/models`). A host path in `MODEL_ROOT` does **not** move the files — they still land in `HOST_MODEL_ROOT` (default `./data/models`) and the web log warns with the variable to change; a Windows path such as `D:\models` in `MODEL_ROOT` makes `docker compose up` fail outright. In v0.4.6 and earlier this misconfiguration made aria2 downloads land inside the container.
+
+Disk layout: vLLM / HF models go to `{MODEL_ROOT}/hf/<org>/<repo>/`; Ollama stores its own models — under `{MODEL_ROOT}/ollama` with `--profile ollama` (mounted as `/root/.ollama` in the Ollama container), or in that server's own directory when `OLLAMA_BASE_URL` points to an external Ollama. Delete task records in the UI (cleaning terminal states removes records only, never downloaded files), or clean the directories above yourself.
 
 </details>
 
 ## API overview
 
-Except `GET /api/health`, all endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
+Except `GET /api/health` and `POST /api/auth/login`, all endpoints require `Authorization: Bearer <token>`, where the token is a session token returned by login or the static `ADMIN_TOKEN`.
 
 | Method & path | Description |
 |---------------|-------------|
@@ -141,6 +158,8 @@ Except `GET /api/health`, all endpoints require `Authorization: Bearer <ADMIN_TO
 | `GET /api/models` · `DELETE /api/models/{id}` | Library scan (path / size) and delete (**removes the model directory on disk**; deleting task records never touches files) |
 | `GET /api/services/ollama/health` · `…/models` · `POST …/pull` | Ollama health, local model list, pull (tag override; pull returns 202 with a task `id`, progress via the download task API) |
 | `GET /api/services/vllm/health` · `…/launch-command` | vLLM health, launch-command generation |
+| `POST /api/auth/login` | Username / password login → `{token, expires_at, username}` (401 on failure, 429 when rate-limited) |
+| `POST /api/auth/logout` | Sign out: rotates the session key, revoking every issued session token |
 | `POST /api/auth/verify` | Verify the token |
 | `GET /api/health` | Liveness probe (auth-free, used by the container healthcheck) |
 
@@ -189,6 +208,19 @@ On start the queue uniformly re-queues every `queued` / `running` task and re-sc
 
 **8. A task keeps failing — how do I find out why?**
 Each task's `message` shows the failure cause or current stage (source resolution, fallback, retry #N), visible via `GET /api/downloads/{id}`; server logs (`docker compose logs web`, JSON) carry the full timeline with task IDs, tokens masked out.
+
+**9. The download says completed, but the model is not in the host directory I expected?**
+Almost always a **host path was put into `MODEL_ROOT`**. `MODEL_ROOT` is the in-container path (keep `/models`); the host directory belongs in `HOST_MODEL_ROOT`.
+- **v0.4.7+**: the model is in `HOST_MODEL_ROOT` (default `./data/models/hf/...` in the repo); `docker compose logs web` warns "MODEL_ROOT=… 是容器内路径" with the fix. After correcting `.env`, move the downloaded directories under the new `HOST_MODEL_ROOT` and `docker compose up -d --force-recreate`.
+- **v0.4.6 and earlier**: aria2 downloads ended up inside the aria2 container. Copy them out **before** `docker compose down` with `docker compose cp aria2:<path> ./` (`web:<path>` for HTTP / ModelScope downloads), then upgrade and fix the config. Since v0.4.7, even with mismatched mounts a task whose aria2 writes elsewhere says so and lands the file over HTTP, and a task whose file is missing fails instead of reporting success.
+
+**10. How do I copy downloaded models elsewhere?**
+They live on the host under `{HOST_MODEL_ROOT}/hf/<org>/<repo>/` (default `./data/models/hf/...`): once the task is completed, `cp -r` / `rsync -a` / `robocopy` them. A leftover `*.aria2` file means that file is unfinished. Ollama models are digest-addressed blobs: copy the whole `ollama/models/` directory or `ollama pull` again on the target.
+
+**11. Security notes**
+- The service **refuses to start** when `ADMIN_PASSWORD` (or `ADMIN_TOKEN` without a password) is the `.env.example` placeholder or weak; session tokens are signed with `DATA_DIR/session.key`: "Sign out" rotates it, **revoking every browser's session at once**; changing the password does the same; deleting the file by hand takes effect after a restart; a default `ARIA2_RPC_SECRET` logs a warning — set a unique random value (containers on the same Docker network could otherwise write files into the model volume via aria2 RPC).
+- With `HF_TOKEN` set, the token is sent to `HF_ENDPOINT` (by default the third-party mirror hf-mirror.com). If you do not trust it, use `https://huggingface.co` or only set the token while fetching gated models.
+- The auth-failure rate limit is per client IP (login and the static `ADMIN_TOKEN` are limited; a valid logged-in session is not, so others cannot lock the admin out). Behind a reverse proxy set `FORWARDED_ALLOW_IPS` to the proxy address and **never to `*`** (anyone could then spoof X-Forwarded-For to dodge the limit).
 
 ## Roadmap
 
