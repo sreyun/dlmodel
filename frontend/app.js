@@ -364,7 +364,7 @@ function showLogin(message, prefillUser) {
     <div class="login-shell">
       <div class="login-card">
         <section class="login-visual">
-          <div class="eyebrow" style="background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.18);color:#fff;">LOCAL MODEL OPS</div>
+          <div class="eyebrow" style="background:rgba(255,255,255,.12);color:#fff;">LOCAL MODEL OPS</div>
           <h1>本机模型中心</h1>
           <p>一站完成模型下载、目录管理，并挂接 vLLM / Ollama。针对国内网络做了镜像与加速默认配置。</p>
           <ul>
@@ -1118,7 +1118,7 @@ function renderLibrary(gen) {
       `${btnLink("#/download", "去下载", true)}<button type="button" id="lib-refresh">刷新</button>`,
     )}
     <div id="lib-msg" aria-live="polite"></div>
-    <div id="lib-stats" class="stats" style="grid-template-columns:repeat(2,minmax(0,1fr));">
+    <div id="lib-stats" class="stats">
       <div class="stat"><div class="label">模型数量</div><div class="value">—</div></div>
       <div class="stat"><div class="label">总占用</div><div class="value">—</div></div>
     </div>
@@ -1226,7 +1226,7 @@ function renderServices(gen) {
           <div id="ollama-health">${healthChip(null, true)}</div>
         </div>
         <div class="service-body">
-          <form id="ollama-pull" class="actions">
+          <form id="ollama-pull" class="actions field-row">
             <label class="field" style="flex:1;min-width:160px;margin:0;">
               <span>模型名称</span>
               <input id="ollama-name" placeholder="llama3.2" required>
@@ -1259,7 +1259,7 @@ function renderServices(gen) {
               <span>端口</span>
               <input id="vllm-port" type="number" value="8000" min="1" max="65535" required>
             </label>
-            <div class="actions" style="align-items:end;">
+            <div class="actions field-row">
               <button class="primary" id="vllm-submit" type="submit">生成命令</button>
               <button type="button" id="copy-cmd" disabled>复制</button>
               <button type="button" id="vllm-refresh">刷新状态</button>

@@ -2,14 +2,23 @@
   --ink: #0f1c24;
   --ink-soft: #3a4f5c;
   --muted: #56697a; /* ≥4.5:1 on white and chip backgrounds (WCAG AA) */
-  --line: #d2dde4;
-  --line-strong: #b4c4cf;
+  /* Lines are kept quiet: cards separate by surface + shadow, so their borders
+     only need to hint at an edge. Form fields keep a slightly firmer line
+     (--line-field) so they stay recognisable as inputs. */
+  --line: #e2e9ee;
+  --line-strong: #cfdae1;
+  --line-field: #d3dde4;
+  --line-hover: #b9cbd4;
   --panel: rgba(255, 255, 255, 0.9);
   --panel-solid: #ffffff;
-  --panel-2: #f5f9fa;
+  --panel-2: #f4f8f9;
   --accent: #0c6b6b;
   --accent-2: #128282;
   --accent-soft: #e1f4f2;
+  --accent-line: rgba(12, 107, 107, 0.32); /* selected / active borders */
+  --accent-tint: rgba(12, 107, 107, 0.05); /* selected surfaces */
+  --focus-ring: 0 0 0 3px rgba(12, 107, 107, 0.12);
+  --focus-outline: 2px solid rgba(12, 107, 107, 0.5);
   --accent-ink: #ffffff;
   --ok: #0a7a48;
   --ok-soft: #e5f6ed;
@@ -17,8 +26,10 @@
   --warn-soft: #fff4e5;
   --danger: #b42318;
   --danger-soft: #fdeceb;
-  --info: #175cd3;
-  --info-soft: #eef4ff;
+  --info: #1f5f8b; /* steel blue: sits next to the teal accent instead of fighting it */
+  --info-soft: #ecf4f9;
+  --surface-1: #f4f8f9; /* inset blocks: messages, previews, nested cards */
+  --surface-2: #edf2f5; /* chips, tracks, skeletons */
   --header: #0b1a21;
   --shadow: 0 12px 28px rgba(15, 35, 45, 0.07);
   --shadow-sm: 0 4px 12px rgba(15, 35, 45, 0.05);
@@ -29,23 +40,35 @@
 
 * { box-sizing: border-box; }
 
+/* Author `display` rules (nav { display: flex } …) would otherwise beat the
+   hidden attribute, e.g. showing the nav and 退出 on the signed-out login page. */
+[hidden] { display: none !important; }
+
+::selection { background: rgba(18, 130, 130, 0.18); }
+
+/* Native checkboxes / radios follow the brand colour instead of browser blue. */
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
+
 html, body {
   margin: 0;
   min-height: 100%;
   color: var(--ink);
   font: 14px/1.45 var(--font);
-  background: #e8eef2;
 }
+
+/* Only the root paints a solid colour: an opaque body background would cover the
+   fixed .bg-layer (z-index -1) and leave it visible only below the body box. */
+html { background: #e9eff3; }
+body { background: transparent; }
 
 .bg-layer {
   position: fixed;
   inset: 0;
   z-index: -1;
   background:
-    radial-gradient(900px 420px at 8% -8%, rgba(20, 135, 135, 0.18), transparent 60%),
-    radial-gradient(700px 380px at 92% 0%, rgba(35, 90, 120, 0.14), transparent 55%),
-    radial-gradient(600px 420px at 70% 110%, rgba(180, 140, 70, 0.10), transparent 50%),
-    linear-gradient(180deg, #edf3f6 0%, #e7eef2 48%, #e4ecef 100%);
+    radial-gradient(900px 420px at 8% -8%, rgba(20, 135, 135, 0.12), transparent 60%),
+    radial-gradient(700px 380px at 92% 0%, rgba(35, 90, 120, 0.09), transparent 55%),
+    linear-gradient(180deg, #eef3f6 0%, #e9eff3 55%, #e6edf1 100%);
 }
 
 .topbar {
@@ -113,13 +136,18 @@ nav .linkish:hover {
 nav a.active {
   background: linear-gradient(135deg, #149090, #0d6e6e);
   color: #fff;
-  box-shadow: 0 6px 16px rgba(13, 110, 110, 0.35);
+  box-shadow: 0 2px 8px rgba(13, 110, 110, 0.22);
 }
 
 #app {
   width: min(1100px, calc(100% - 28px));
   margin: 16px auto 48px;
 }
+
+/* #app is focused programmatically after navigation so screen readers announce
+   the new page; it is not an interactive control, so it gets no focus box. */
+#app:focus,
+#app:focus-visible { outline: none; }
 
 .page-head {
   display: flex;
@@ -151,7 +179,6 @@ nav a.active {
   padding: 2px 8px;
   border-radius: 999px;
   background: rgba(255,255,255,0.7);
-  border: 1px solid var(--line);
   color: var(--accent);
   font-size: 0.68rem;
   font-weight: 600;
@@ -160,7 +187,7 @@ nav a.active {
 
 .stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 8px;
   margin-bottom: 10px;
 }
@@ -187,15 +214,15 @@ button.stat,
 
 button.stat:hover,
 .stat.clickable:hover {
-  border-color: var(--accent-2);
+  border-color: var(--line-hover);
   transform: translateY(-1px);
 }
 
 button.stat.selected,
 .stat.clickable.selected {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
-  background: #fff;
+  border-color: var(--accent-line);
+  background: linear-gradient(180deg, #f4fbfa, #ffffff);
+  box-shadow: inset 0 -2px 0 var(--accent-2), var(--shadow-sm);
 }
 
 .stat .label { color: var(--muted); font-size: 0.75rem; }
@@ -269,7 +296,7 @@ button.stat.selected,
   transition: 0.16s ease;
 }
 
-.choice:hover { border-color: var(--accent-2); transform: translateY(-1px); }
+.choice:hover { border-color: var(--line-hover); transform: translateY(-1px); }
 .choice input {
   position: absolute;
   opacity: 0;
@@ -278,10 +305,10 @@ button.stat.selected,
 .choice strong { display: block; margin-bottom: 2px; font-size: 0.92rem; }
 .choice span { color: var(--muted); font-size: 0.78rem; line-height: 1.35; }
 .choice:has(input:checked) {
-  border-color: var(--accent);
-  background: linear-gradient(180deg, #f3fbfa, #ffffff);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: var(--accent-line);
+  background: linear-gradient(180deg, #f2faf9, #ffffff);
 }
+.choice:has(input:checked) strong { color: var(--accent); }
 
 label.field {
   display: block;
@@ -296,22 +323,54 @@ label.field > span {
   font-weight: 560;
 }
 
+/* Helper text under a field: secondary, not another label. */
+label.field > span.hint {
+  margin: 5px 0 0;
+  font-size: 0.78rem;
+  font-weight: 400;
+}
+label.field > span.hint:empty { display: none; }
+label.field > span.secret-preview { margin-bottom: 0; font-weight: 400; }
+
+/* A field + its buttons on one row: buttons line up with the input, not the label. */
+.actions.field-row { align-items: flex-end; }
+.actions.field-row > button { min-height: 38px; padding-inline: 14px; }
+
 input, select, textarea, button { font: inherit; }
 
 input, select, textarea {
   width: 100%;
   padding: 8px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-field);
   border-radius: 10px;
   background: #fff;
   color: var(--ink);
   transition: 0.15s ease;
 }
 
-input:focus, select:focus, textarea:focus {
+input:hover:not(:disabled):not(:focus),
+select:hover:not(:disabled):not(:focus),
+textarea:hover:not(:disabled):not(:focus) {
+  border-color: var(--line-hover);
+}
+
+input:not([type="checkbox"]):not([type="radio"]):focus,
+select:focus,
+textarea:focus {
   outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(13, 110, 110, 0.15);
+  border-color: rgba(12, 107, 107, 0.55);
+  box-shadow: var(--focus-ring);
+}
+
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: 2px;
+}
+
+input:disabled, select:disabled, textarea:disabled {
+  background: var(--panel-2);
+  color: var(--muted);
 }
 
 .actions {
@@ -325,7 +384,7 @@ input:focus, select:focus, textarea:focus {
 
 button {
   padding: 6px 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-field);
   border-radius: 999px;
   background: #fff;
   color: var(--ink);
@@ -339,17 +398,25 @@ button:hover:not(:disabled) {
   box-shadow: var(--shadow-sm);
 }
 
+/* Zero-specificity hover border, so .primary / .selected / .active keep theirs. */
+button:where(:hover:not(:disabled)) { border-color: var(--line-hover); }
+
+/* Keyboard focus only (:focus-visible): mouse clicks never leave a ring. */
 button:focus-visible,
 a:focus-visible,
 .linkish:focus-visible,
-.skip-link:focus-visible {
-  outline: 3px solid rgba(13, 110, 110, 0.45);
+.skip-link:focus-visible,
+[tabindex="0"]:focus-visible {
+  outline: var(--focus-outline);
   outline-offset: 2px;
 }
 
+button:focus:not(:focus-visible),
+a:focus:not(:focus-visible) { outline: none; }
+
 .choice:has(input:focus-visible) {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(13, 110, 110, 0.2);
+  outline: var(--focus-outline);
+  outline-offset: 2px;
 }
 
 a.btn {
@@ -357,7 +424,7 @@ a.btn {
   align-items: center;
   justify-content: center;
   padding: 6px 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-field);
   border-radius: 999px;
   background: #fff;
   color: var(--ink);
@@ -486,10 +553,10 @@ fieldset.choice-set > legend {
   font-size: 0.82rem;
 }
 
-.filter-chip:hover { border-color: var(--accent-2); }
+.filter-chip:hover { border-color: var(--line-hover); color: var(--ink); }
 .filter-chip.active {
   background: var(--accent-soft);
-  border-color: var(--accent);
+  border-color: transparent;
   color: var(--accent);
   font-weight: 600;
 }
@@ -497,7 +564,7 @@ fieldset.choice-set > legend {
   min-width: 1.2em;
   padding: 0 5px;
   border-radius: 999px;
-  background: rgba(0,0,0,0.06);
+  background: var(--surface-2);
   font-size: 0.74rem;
   text-align: center;
 }
@@ -513,32 +580,22 @@ fieldset.choice-set > legend {
 }
 
 .muted-chip {
-  background: #f1f5f7 !important;
+  background: var(--surface-1) !important;
   font-weight: 500 !important;
 }
 
-.task-card.status-completed {
-  border-left: 3px solid var(--ok);
-}
-.task-card.status-failed {
-  border-left: 3px solid var(--danger);
-}
-.task-card.status-cancelled {
-  border-left: 3px solid #94a3b0;
-}
-.task-card.status-running {
-  border-left: 3px solid var(--accent);
-}
-.task-card.status-queued {
-  border-left: 3px solid var(--warn);
-}
-.task-card.status-paused {
-  border-left: 3px solid var(--warn);
-}
+/* Status is shown by the chip; the card edge only carries a soft 3px strip
+   (inset shadow, so it follows the rounded corner instead of a thick border). */
+.task-card { --bar: transparent; }
+.task-card.status-completed { --bar: rgba(10, 122, 72, 0.45); }
+.task-card.status-failed { --bar: rgba(180, 35, 24, 0.55); }
+.task-card.status-cancelled { --bar: rgba(86, 105, 122, 0.3); }
+.task-card.status-running { --bar: rgba(12, 107, 107, 0.6); }
+.task-card.status-queued,
+.task-card.status-paused { --bar: rgba(154, 91, 0, 0.45); }
 
 .task-card:hover {
   border-color: var(--line-strong);
-  box-shadow: var(--shadow);
 }
 
 .path-preview {
@@ -549,7 +606,7 @@ fieldset.choice-set > legend {
   padding: 8px 10px;
   border-radius: 10px;
   background: var(--panel-2);
-  border: 1px dashed var(--line-strong);
+  border: 1px solid var(--line);
   color: var(--ink-soft);
   font-family: Consolas, "Liberation Mono", monospace;
   font-size: 0.8rem;
@@ -591,10 +648,19 @@ button.primary {
   color: var(--accent-ink);
 }
 
+button.primary:hover:not(:disabled),
+a.btn.primary:hover {
+  box-shadow: 0 4px 12px rgba(12, 107, 107, 0.2);
+}
+
 button.danger {
   color: var(--danger);
-  border-color: #efc4bf;
   background: #fff;
+}
+
+button.danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: rgba(180, 35, 24, 0.32);
 }
 
 button.ghost {
@@ -611,25 +677,25 @@ button:disabled {
 .hint, .muted { color: var(--muted); font-size: 0.84rem; }
 
 .flash.error {
-  border-color: #f0c2bc;
+  border-color: rgba(180, 35, 24, 0.16);
   background: var(--danger-soft);
   color: var(--danger);
 }
 
 .flash.ok {
-  border-color: #b9e6cb;
+  border-color: rgba(10, 122, 72, 0.16);
   background: var(--ok-soft);
   color: var(--ok);
 }
 
 .flash.info {
-  border-color: #c7d7f5;
+  border-color: rgba(31, 95, 139, 0.16);
   background: var(--info-soft);
   color: var(--info);
 }
 
 .login-shell {
-  min-height: calc(100vh - 80px);
+  min-height: calc(100vh - 52px - 64px); /* topbar + #app vertical margins */
   display: grid;
   place-items: center;
   padding: 16px 0;
@@ -671,8 +737,7 @@ button:disabled {
 .login-visual li {
   padding: 8px 10px;
   border-radius: 10px;
-  background: rgba(255,255,255,0.1);
-  border: 1px solid rgba(255,255,255,0.12);
+  background: rgba(255,255,255,0.09);
   font-size: 0.86rem;
 }
 
@@ -688,11 +753,19 @@ button:disabled {
   padding: 10px 12px;
   background: linear-gradient(180deg, rgba(255,255,255,0.98), rgba(248,251,252,0.96));
   box-shadow: var(--shadow-sm);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.task-card {
+  box-shadow: inset 3px 0 0 var(--bar), var(--shadow-sm);
+}
+
+.task-card:hover {
+  box-shadow: inset 3px 0 0 var(--bar), var(--shadow);
 }
 
 .task-card.is-running {
-  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
-  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-sm);
+  border-color: rgba(12, 107, 107, 0.2);
 }
 
 .task-top, .model-top, .service-top {
@@ -724,7 +797,7 @@ button:disabled {
   border-radius: 999px;
   font-size: 0.7rem;
   font-weight: 650;
-  background: #eef3f6;
+  background: var(--surface-2);
   color: var(--muted);
 }
 
@@ -732,7 +805,7 @@ button:disabled {
 .chip.status-running { background: var(--accent-soft); color: var(--accent); }
 .chip.status-completed { background: var(--ok-soft); color: var(--ok); }
 .chip.status-failed { background: var(--danger-soft); color: var(--danger); }
-.chip.status-cancelled { background: #eef2f5; color: var(--muted); }
+.chip.status-cancelled { background: var(--surface-2); color: var(--muted); }
 .chip.status-paused { background: var(--warn-soft); color: var(--warn); }
 .chip.ok { background: var(--ok-soft); color: var(--ok); }
 .chip.down { background: var(--danger-soft); color: var(--danger); }
@@ -749,7 +822,7 @@ button:disabled {
 .progress-track {
   height: 7px;
   border-radius: 999px;
-  background: #e4eef2;
+  background: var(--surface-2);
   overflow: hidden;
 }
 
@@ -763,7 +836,7 @@ button:disabled {
   height: 100%;
   width: 0%;
   border-radius: inherit;
-  background: linear-gradient(90deg, #0d6e6e, #1aa39a);
+  background: linear-gradient(90deg, #0f7171, #2a9f98);
   transition: width 0.35s ease;
 }
 
@@ -772,12 +845,13 @@ button:disabled {
   animation: indeterminate 1.15s ease-in-out infinite;
 }
 
-.progress-fill.done { background: linear-gradient(90deg, #0b7a45, #12b76a); }
-.progress-fill.failed { width: 100%; background: linear-gradient(90deg, #b42318, #f04438); }
-.progress-fill.paused { background: linear-gradient(90deg, #b7791f, #f0b429); }
+.progress-fill.done { background: linear-gradient(90deg, #17804f, #3aa877); }
+/* Ended states are informational, not alarms: muted fills, the chip carries status. */
+.progress-fill.failed { width: 100%; background: rgba(180, 35, 24, 0.32); }
+.progress-fill.paused { background: linear-gradient(90deg, #b07a22, #d1a046); }
 .progress-fill.cancelled {
   width: 100%;
-  background: linear-gradient(90deg, #94a3b0, #cbd5e1);
+  background: #cdd6dd;
 }
 
 @keyframes indeterminate {
@@ -789,7 +863,7 @@ button:disabled {
   margin-top: 6px;
   padding: 6px 8px;
   border-radius: 8px;
-  background: #f3f7f9;
+  background: var(--surface-1);
   color: var(--muted);
   font-size: 0.8rem;
   word-break: break-word;
@@ -822,6 +896,8 @@ button:disabled {
 .service-body { margin-top: 10px; }
 .service-card .model-card {
   padding: 8px 10px;
+  border-color: transparent;
+  background: var(--panel-2);
   box-shadow: none;
 }
 
@@ -866,16 +942,12 @@ button:disabled {
   margin-top: 6px;
   padding: 8px 10px;
   border-radius: 8px;
-  background: rgba(16, 120, 108, 0.08);
-  border: 1px solid rgba(16, 120, 108, 0.22);
+  background: var(--accent-tint);
+  border: 1px solid rgba(12, 107, 107, 0.12);
   color: var(--ink);
   font-family: Consolas, "Liberation Mono", monospace;
   font-size: 0.8rem;
   word-break: break-all;
-}
-
-.secret-preview[hidden] {
-  display: none;
 }
 
 .section-card h3 {
@@ -897,7 +969,7 @@ button:disabled {
   text-align: center;
   border: 1px dashed var(--line-strong);
   border-radius: 12px;
-  background: rgba(255,255,255,0.55);
+  background: rgba(255,255,255,0.6);
   font-size: 0.88rem;
 }
 
@@ -906,7 +978,7 @@ button:disabled {
 .skeleton {
   height: 14px;
   border-radius: 999px;
-  background: linear-gradient(90deg, #e8eef2, #f7fafb, #e8eef2);
+  background: linear-gradient(90deg, var(--surface-2), #f7fafb, var(--surface-2));
   background-size: 200% 100%;
   animation: shimmer 1.2s linear infinite;
 }
@@ -930,16 +1002,18 @@ th, td {
 }
 
 th { color: var(--muted); font-weight: 600; }
+tr:last-child > td { border-bottom: 0; }
 
 @media (max-width: 900px) {
   .login-card,
   .grid-2,
   .form-grid,
   .choice-grid,
-  .service-grid,
-  .stats {
+  .service-grid {
     grid-template-columns: 1fr;
   }
+
+  .stats { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
 
   .page-head,
   .task-top,
@@ -956,4 +1030,10 @@ th { color: var(--muted); font-weight: 600; }
   }
 
   #app { width: min(100% - 20px, 1140px); margin-top: 18px; }
+}
+
+@media (max-width: 600px) {
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* odd count (5 task stats): the last card spans the row instead of dangling */
+  .stats > :last-child:nth-child(odd) { grid-column: 1 / -1; }
 }
