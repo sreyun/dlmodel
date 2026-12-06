@@ -34,7 +34,7 @@ from pathlib import Path, PurePosixPath
 import httpx
 
 from app.config import get_settings
-from app.deploy import store
+from app.deploy import store, vllm_auth
 from app.deploy.docker_client import DockerClient, DockerError, DockerUnavailable
 from app.deploy.spec import (
     CONTAINER_PORT,
@@ -162,6 +162,8 @@ class DeploymentManager:
         self._reloads: dict[str, list[float]] = {}
         self._monitor: asyncio.Task | None = None
         self._env: HostEnv | None = None
+        self._create_lock = asyncio.Lock()  # port choice + insert must be atomic
+        self._auth_lock = asyncio.Lock()  # one writer for the shared auth module
 
     # ---- service lifecycle --------------------------------------------------
 
@@ -269,7 +271,18 @@ class DeploymentManager:
             if body.model not in names:
                 raise ValueError("Ollama 中没有该模型，请先在「下载」页拉取")
 
+        async with self._create_lock:
+            dep = await self._insert_new(body)
+        self._spawn(dep["id"], settings)
+        return dep
+
+    async def _insert_new(self, body: DeploymentCreate) -> dict:
         existing = await store.list_all()
+        if body.engine == "ollama" and any(
+            d["engine"] == "ollama" and d["model"] == body.model for d in existing
+        ):
+            # Two rows for one Ollama model fight: stopping one unloads the other.
+            raise ValueError("该 Ollama 模型已有部署，请直接使用或先删除原部署")
         port = body.port
         if body.engine == "vllm":
             used = {d["port"] for d in existing if d["engine"] == "vllm" and d.get("port")}
@@ -298,7 +311,6 @@ class DeploymentManager:
             "message": "等待启动",
         }
         dep["id"] = await store.insert(dep)
-        self._spawn(dep["id"], settings)
         return dep
 
     # ---- actions ------------------------------------------------------------
@@ -335,8 +347,18 @@ class DeploymentManager:
             note = "已停止"
             if dep["engine"] == "vllm":
                 ref = dep.get("container_id") or container_name(dep_id, dep["served_name"])
-                async with DockerClient() as client:
-                    await client.stop_container(ref)
+                try:
+                    async with DockerClient() as client:
+                        await client.stop_container(ref)
+                except (DockerUnavailable, DockerError) as exc:
+                    # The launch job is already cancelled: leaving a busy status
+                    # would relaunch it at the next dlmodel start. An already
+                    # stopped / failed row keeps its state.
+                    if dep["status"] not in ("stopped", "failed"):
+                        await store.update(
+                            dep_id, status="failed", message=f"停止失败：{exc}（容器可能仍在运行）"
+                        )
+                    raise
             else:
                 try:
                     await self._ollama_unload(dep, settings)
@@ -362,8 +384,11 @@ class DeploymentManager:
                 try:
                     async with DockerClient() as client:
                         await client.remove_container(ref)
-                except DockerUnavailable:
+                except DockerUnavailable as exc:
                     if dep.get("container_id"):
+                        await store.update(
+                            dep_id, status="failed", message=f"删除失败：{exc}（稍后重试删除）"
+                        )
                         raise
             else:
                 try:
@@ -451,6 +476,8 @@ class DeploymentManager:
         try:
             async with self._lock(dep_id):
                 dep = await self._require(dep_id)
+                if dep["status"] not in BUSY:
+                    return  # stopped / deleted while this job waited for the lock
                 if dep["engine"] == "vllm":
                     await self._launch_vllm(dep, settings, resume=resume)
                 else:
@@ -507,6 +534,7 @@ class DeploymentManager:
                 host_model_dir=host_model_dir(env.host_model_root, dep["model"]),
                 bind_ip=get_settings().deploy_bind,
                 network=env.network,
+                host_auth_dir=await self._auth_module_dir(env),
             )
             container_id = await client.create_container(name, spec)
             await store.update(
@@ -521,6 +549,29 @@ class DeploymentManager:
             except DockerError as exc:
                 raise RuntimeError(f"容器启动失败：{exc}") from exc
             await self._wait_ready(client, dep, settings)
+
+    async def _auth_module_dir(self, env: HostEnv) -> str:
+        """Write the auth middleware under MODEL_ROOT; return its host path."""
+        local = Path(get_settings().model_root) / vllm_auth.RELATIVE_DIR
+        target = local / f"{vllm_auth.MODULE_NAME}.py"
+
+        def _write() -> None:
+            local.mkdir(parents=True, exist_ok=True)
+            if target.is_file() and target.read_text(encoding="utf-8") == vllm_auth.MODULE_SOURCE:
+                return
+            # Unique temp name: concurrent launches must not replace each other's file.
+            tmp = local / f".{vllm_auth.MODULE_NAME}.{secrets.token_hex(6)}.tmp"
+            tmp.write_text(vllm_auth.MODULE_SOURCE, encoding="utf-8")
+            os.replace(tmp, target)
+
+        try:
+            async with self._auth_lock:
+                await asyncio.to_thread(_write)
+        except OSError as exc:
+            raise RuntimeError(
+                f"无法写入鉴权模块 {target}（{exc.strerror or exc}）：模型目录需对 web 可写"
+            ) from exc
+        return str(PurePosixPath(env.host_model_root) / vllm_auth.RELATIVE_DIR)
 
     async def _pull(self, client: DockerClient, dep_id: str, image: str) -> None:
         await store.update(dep_id, status="pulling", message=f"正在拉取镜像 {image}…")
@@ -557,7 +608,15 @@ class DeploymentManager:
         started = _clock()
         deadline = started + max(60, int(get_settings().deploy_ready_timeout))
         while True:
-            info = await client.inspect_container(dep["container_id"])
+            try:
+                info = await client.inspect_container(dep["container_id"])
+            except DockerUnavailable:
+                # A slow / restarting daemon is not a model failure: retry until
+                # the deadline instead of failing a launch that may still succeed.
+                if _clock() > deadline:
+                    raise
+                await asyncio.sleep(_READY_POLL_SEC)
+                continue
             if info is None:
                 raise RuntimeError("容器已被删除")
             state = info.get("State") or {}
@@ -636,7 +695,7 @@ class DeploymentManager:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # never let the monitor die
-                logger.debug("deploy monitor: %s", exc)
+                logger.warning("deploy monitor tick failed: %s", exc)
             await asyncio.sleep(_MONITOR_SEC)
 
     async def reconcile(self, settings: dict) -> None:
@@ -652,12 +711,21 @@ class DeploymentManager:
             async with DockerClient() as client:
                 await self._host_env(client)
                 for dep in deps:
-                    await self._reconcile_one(dep["id"], settings, client, loaded)
+                    await self._reconcile_safely(dep["id"], settings, client, loaded)
         except DockerUnavailable:
             # Docker gone: vLLM rows keep their last known state; Ollama still checks.
             for dep in deps:
                 if dep["engine"] == "ollama":
-                    await self._reconcile_one(dep["id"], settings, None, loaded)
+                    await self._reconcile_safely(dep["id"], settings, None, loaded)
+
+    async def _reconcile_safely(self, dep_id, settings, client, loaded) -> None:
+        """One deployment's failure must not stop the others from being checked."""
+        try:
+            await self._reconcile_one(dep_id, settings, client, loaded)
+        except DockerUnavailable:
+            raise
+        except Exception as exc:
+            logger.warning("deploy monitor: %s check failed: %s", dep_id, exc)
 
     async def _reconcile_one(self, dep_id, settings, client, loaded) -> None:
         lock = self._lock(dep_id)
@@ -711,10 +779,10 @@ class DeploymentManager:
             async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
                 resp = await client.get(f"{base}/api/ps")
                 resp.raise_for_status()
-                models = resp.json().get("models") or []
-        except (httpx.HTTPError, ValueError, AttributeError):
+                models = [m for m in resp.json().get("models") or [] if isinstance(m, dict)]
+            return {m.get("name") for m in models} | {m.get("model") for m in models}
+        except Exception:  # bad URL, non-JSON, odd payload: treat as unreachable
             return None
-        return {m.get("name") for m in models} | {m.get("model") for m in models}
 
     async def _reconcile_ollama(self, dep: dict, settings: dict, loaded) -> None:
         if loaded is None:

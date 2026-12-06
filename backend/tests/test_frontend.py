@@ -65,7 +65,7 @@ def test_spa_assets_use_token_and_task_poll(monkeypatch, tmp_path):
         assert "/api/auth/login" in js.text
         assert "task-list" in js.text
         assert "progress-fill" in js.text
-        assert "taskCard" in js.text
+        assert "taskParts" in js.text
         # 进度的真实度：分母未知时要说清楚，并不得再回退到写死的假宽度
         assert "总大小测算中" in js.text
         assert "总大小未知" in js.text

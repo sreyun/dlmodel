@@ -10,8 +10,8 @@ Bearer <value>``:
 
 Session tokens are stateless: ``s1.<payload>.<hmac>``. The HMAC key is a random
 per-installation secret stored in ``DATA_DIR/session.key`` mixed with the current
-username and password, so changing the password (or deleting the key file)
-invalidates every issued session.
+username and password, so changing the password, signing out (key rotation) or
+deleting the key file and restarting invalidates every issued session.
 """
 
 import base64
@@ -260,17 +260,22 @@ def verify_session(token: str) -> bool:
         return False
     try:
         payload, signature = token[len(_SESSION_PREFIX) :].split(".", 1)
-        claims = json.loads(_unb64(payload))
         given = _unb64(signature)
     except (ValueError, TypeError):
-        return False
-    if not isinstance(claims, dict):
         return False
     username = _admin_username()
     expected = hmac.new(
         _signing_key(username, password), payload.encode(), hashlib.sha256
     ).digest()
+    # Authenticate before parsing: json.loads on attacker-chosen input could
+    # raise (deep nesting -> RecursionError) and turn into an unthrottled 500.
     if not hmac.compare_digest(given, expected):
+        return False
+    try:
+        claims = json.loads(_unb64(payload))
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(claims, dict):
         return False
     if claims.get("u") != username:
         return False
@@ -316,11 +321,15 @@ def _rate_limited(key: str) -> bool:
 def _record_failure(key: str) -> None:
     now = time.monotonic()
     if key not in _fail_buckets and len(_fail_buckets) >= _MAX_BUCKETS:
-        # Bound memory under an address spray: drop buckets that have expired.
+        # Bound memory under an address spray: drop buckets that have expired,
+        # and if every bucket is still fresh, evict the oldest instead of growing.
         for stale in [
             k for k, v in _fail_buckets.items() if now - v[-1] >= _FAIL_WINDOW_SEC
         ]:
             del _fail_buckets[stale]
+        while len(_fail_buckets) >= _MAX_BUCKETS:
+            oldest = min(_fail_buckets, key=lambda k: _fail_buckets[k][-1])
+            del _fail_buckets[oldest]
     _fail_buckets[key].append(now)
 
 

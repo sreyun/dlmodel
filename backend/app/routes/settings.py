@@ -146,7 +146,14 @@ def _coerce(key: str, raw: str):
 
 
 def _validate_url(key: str, value: str) -> None:
-    parsed = urlparse(value.strip())
+    try:
+        parsed = urlparse(value.strip())
+        parsed.port  # noqa: B018 - raises ValueError on "host:abc" / out-of-range ports
+    except ValueError:
+        # e.g. a full-width colon from a Chinese IME ("http://ollama：11434").
+        raise HTTPException(
+            status_code=400, detail=f"{key} 地址格式无效（检查冒号、端口与括号）"
+        ) from None
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise HTTPException(
             status_code=400,
@@ -291,6 +298,10 @@ async def put_settings_route(
             raise HTTPException(status_code=400, detail=f"{key} 必须大于等于 1")
         if key in _BOOL_KEYS:
             stored = "1" if bool(value) else "0"
+        elif key in _URL_KEYS and isinstance(value, str):
+            # Store what was validated: trimmed, without a trailing slash (callers
+            # append "/api/…" and a double slash 404s on Ollama's router).
+            stored = value.strip().rstrip("/")
         else:
             stored = "" if value is None else str(value)
         if (key in _TOKEN_KEYS or key in _WEBHOOK_KEYS) and optional_secret(stored) is None:
@@ -358,5 +369,13 @@ async def notify_test_route(
         except Exception as exc:
             results[channel] = str(exc)
     if sent == 0:
-        raise HTTPException(status_code=400, detail=f"未成功发送：{results}")
+        # Keep the 400 (API contract) but say it in words, not as a Python dict.
+        names = {"dingtalk": "钉钉", "feishu": "飞书", "wecom": "企业微信"}
+        if all(status == "未配置" for status in results.values()):
+            detail = "没有可测试的 Webhook，请先填写至少一个。"
+        else:
+            detail = "发送失败：" + "；".join(
+                f"{names.get(ch, ch)}：{status}" for ch, status in results.items()
+            )
+        raise HTTPException(status_code=400, detail=detail)
     return {"ok": True, "results": results}

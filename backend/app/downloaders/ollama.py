@@ -57,12 +57,13 @@ async def download_ollama(
     on_progress: ProgressCallback,
     on_log: LogCallback,
 ) -> None:
-    url = f"{base_url}/api/pull"
+    url = f"{base_url.rstrip('/')}/api/pull"  # "…:11434//api/pull" 404s
     await on_log(f"正在从 {url} 拉取 Ollama 模型 {name}")
 
     layers: dict[str, dict[str, int]] = {}
     sample = {"ts": 0.0, "done": 0}
     saw_success = False
+    last_status = ""
 
     async def report() -> None:
         done = sum(item["completed"] for item in layers.values())
@@ -92,7 +93,11 @@ async def download_ollama(
                     continue
 
                 status = data.get("status", "")
-                await on_log(status)
+                # Ollama repeats the same status on every progress line; each log
+                # call is a DB write, so only record changes.
+                if status and status != last_status:
+                    last_status = status
+                    await on_log(status)
 
                 total = data.get("total")
                 completed = data.get("completed")

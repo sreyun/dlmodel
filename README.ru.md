@@ -2,8 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-%E2%89%A53.11-blue)](backend/pyproject.toml)
-[![Release](https://img.shields.io/badge/release-v0.4.7-green)](https://github.com/sreyun/dlmodel/tags)
-[![CI](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml/badge.svg)](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml)
+[![Release](https://img.shields.io/badge/release-v0.4.8-green)](https://github.com/sreyun/dlmodel/tags)
+[![CI](https://github.com/sreyun/dlmodel/actions/workflows/ci.yml/badge.svg)](https://github.com/sreyun/dlmodel/actions/workflows/ci.yml)
 [![Image](https://img.shields.io/badge/image-Huawei%20SWR-orange)](#развёртывание-и-образы)
 
 [简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · **Русский**
@@ -106,7 +106,7 @@ docker compose up -d
 | `DLMODEL_IMAGE` | SWR `:latest` | Прод-образ; для отката зафиксируйте `:vX.Y.Z` |
 | `ARIA2_IMAGE` | `p3terx/aria2-pro` через SWR | Образ aria2 (с v0.4.1 по умолчанию адрес с ускорением SWR, загрузка без прокси) |
 | `WEB_BIND` / `WEB_PORT` | `0.0.0.0` / `8080` | Привязка и порт web-интерфейса |
-| `PUID` / `PGID` | `0` / `0` | Идентификатор aria2; должен совпадать с правами на том моделей |
+| `ARIA2_PUID` / `ARIA2_PGID` | `0` / `0` | Идентификатор aria2; должен совпадать с правами на том моделей |
 
 `HF_TOKEN` / `MODELSCOPE_API_TOKEN`, сохранённые на странице настроек (в SQLite), имеют приоритет над одноимёнными переменными окружения и могут меняться «на горячую».
 
@@ -119,7 +119,7 @@ docker compose up -d
 | `./data/app` | `/data` (`DATA_DIR`) | SQLite `app.db`, настройки |
 | `./data/aria2` | `/config` | Конфиг, сессия и трекер-лог aria2 |
 
-Раскладка на диске: vLLM / HF — `{MODEL_ROOT}/hf/<org>/<repo>/`; Ollama — `{MODEL_ROOT}/ollama` (монтируется в `/root/.ollama` контейнера Ollama). Удаляйте записи задач через UI (очистка терминальных состояний удаляет только записи, файлы остаются на диске) или чистите перечисленные каталоги самостоятельно.
+Раскладка на диске: vLLM / HF — `{MODEL_ROOT}/hf/<org>/<repo>/`; Ollama — `{HOST_MODEL_ROOT}/ollama` (монтируется в `/root/.ollama` контейнера Ollama). Удаляйте записи задач через UI (очистка терминальных состояний удаляет только записи, файлы остаются на диске) или чистите перечисленные каталоги самостоятельно.
 
 </details>
 
@@ -153,14 +153,14 @@ docker compose up -d
 
 На странице «部署» загруженная модель публикуется как **OpenAI-совместимый API** в один клик.
 
-- **vLLM**: отдельный GPU-контейнер на каждое развёртывание. Монтируется только эта модель (read-only), порт назначается автоматически, у каждого развёртывания свой API-ключ. Нужен Docker socket: добавьте в `.env` строку `COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml`.
+- **vLLM**: отдельный GPU-контейнер на каждое развёртывание. Монтируется только эта модель (read-only), порт назначается автоматически, у каждого развёртывания свой API-ключ. Нужен Docker socket: добавьте в `.env` строку две строки `COMPOSE_PATH_SEPARATOR=:` и `COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml` (в редакторе: `>>` в PowerShell пишет UTF-16), затем выполните `docker compose up -d`. API-ключ требуется на всех маршрутах, кроме `/health` и `/ping` (собственный ключ vLLM защищает только `/v1/*`, остальное dlmodel закрывает через `--middleware`).
 - **Ollama**: модель постоянно держится в памяти общего Ollama и перезагружается автоматически после его перезапуска.
 - **Передача**: Base URL, имя модели, API-ключ, примеры curl / Python. Также есть онлайн-тест, логи и подсказки по причинам сбоев.
 - **Безопасность**: Docker socket даёт права уровня root. Включайте его только с надёжным `ADMIN_PASSWORD` и в доверенной сети.
 
 ## Развёртывание и образы
 
-- **Продакшен**: `docker compose up -d` — образ по умолчанию `swr.cn-east-3.myhuaweicloud.com/sreyun/dlmodel:latest` (образ aria2 тоже через SWR-ускорение); `pull_policy: always` обновляет образ при каждом `up`; для фиксации версии или отката задайте `DLMODEL_IMAGE=…:vX.Y.Z` в `.env`
+- **Продакшен**: `docker compose up -d` — образ по умолчанию `swr.cn-east-3.myhuaweicloud.com/sreyun/dlmodel:latest` (образ aria2 тоже через SWR-ускорение); `pull_policy: missing` (локальный образ используется повторно; обновление — `docker compose pull && docker compose up -d`); для фиксации версии или отката задайте `DLMODEL_IMAGE=…:vX.Y.Z` в `.env`
 - **Релизный CI**: push тега `v*` запускает GitHub Actions «Build and push Huawei SWR», обновляя `:<tag>` и `:latest`; требуются Secrets `HW_ACCESS_KEY` / `HW_SECRET_KEY` (опционально Variable `HW_SWR_NAMESPACE`, по умолчанию `sreyun`), организацию заранее создайте в [консоли SWR](https://console.huaweicloud.com/swr) (регион cn-east-3); ручной перезапуск: Actions → Run workflow
 
 ### Опциональные инференс-сервисы
@@ -173,13 +173,35 @@ docker compose --profile vllm up -d        # OpenAI-совместимый: http
 ```
 
 - `VLLM_MODEL` должен указывать на **конкретный скачанный путь репозитория** (например `/models/hf/Qwen/Qwen3-0.6B`), а не на корень `/models/hf`; запишите его в `.env` после завершения загрузки и пересоздайте `vllm`
-- vLLM по умолчанию использует образ `vllm/vllm-openai:latest` + `runtime: nvidia`; `HUGGING_FACE_HUB_TOKEN` пробрасывается из `HF_TOKEN`
-- Модели, загруженные через Ollama, хранятся в `{MODEL_ROOT}/ollama` (монтируется как `/root/.ollama`) и общие с источником Ollama на странице загрузок
+- vLLM по умолчанию использует образ `vllm/vllm-openai:v0.11.2` + `runtime: nvidia`; `HUGGING_FACE_HUB_TOKEN` пробрасывается из `HF_TOKEN`
+- Модели, загруженные через Ollama, хранятся в `{HOST_MODEL_ROOT}/ollama` (монтируется как `/root/.ollama`) и общие с источником Ollama на странице загрузок
+
+## Требования и настройки развёртывания (v0.4.8)
+
+| Пункт | Значение |
+|-------|----------|
+| Docker Engine / Compose | 20.10+ / v2.24.4+ (`docker compose version`) |
+| GPU (только vLLM) | драйвер NVIDIA + NVIDIA Container Toolkit (`docker run --rm --gpus all nvidia/cuda:12.4.0-base-ubuntu22.04 nvidia-smi`) |
+| `VLLM_IMAGE` | по умолчанию `vllm/vllm-openai:v0.11.2` (проверено); в Китае — `swr.cn-east-3.myhuaweicloud.com/sreyun/docker.io/vllm/vllm-openai:v0.11.2` |
+| `DEPLOY_BIND` / `DEPLOY_PUBLIC_HOST` | адрес публикации портов развёртываний (по умолчанию `0.0.0.0`) / хост в инструкциях для клиентов |
+| `DEPLOY_READY_TIMEOUT` | сколько секунд ждать готовности vLLM (по умолчанию 1800) |
+| `DEPLOY_HOST_MODEL_ROOT` | только если dlmodel не находит свой контейнер: абсолютный путь `HOST_MODEL_ROOT` на хосте |
+| Обновление | `pull_policy: missing`, поэтому `docker compose pull && docker compose up -d` |
+
+> Порты, опубликованные Docker, обходят ufw / firewalld. Для доступа только с этой машины задайте `WEB_BIND=127.0.0.1` / `DEPLOY_BIND=127.0.0.1`.
+
+**Частые проблемы** (подробно — в [китайской](README.md#常见问题--故障排查) / [английской](README.en.md#faq--troubleshooting) версиях)
+- Контейнер web постоянно перезапускается: `docker compose logs web`; обычно слабый или шаблонный `ADMIN_PASSWORD`.
+- `could not select device driver "nvidia"`: установите NVIDIA Container Toolkit и выполните `sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`.
+- «Docker socket не смонтирован»: проверьте две строки в `.env` (`COMPOSE_PATH_SEPARATOR` / `COMPOSE_FILE`) и `docker compose config | grep docker.sock`.
+- Клиенты не могут подключиться: `DEPLOY_PUBLIC_HOST`, файрвол (порты от 8001), заголовок `Authorization: Bearer <API-ключ>`.
+- Запуск без сети: `docker compose up -d --pull never`.
+- Большой файл aria2 качается заново после паузы: в `./data/aria2/script.conf` установите `delete-on-removed=false` и выполните `docker compose restart aria2`.
 
 ## FAQ / Устранение неполадок
 
 **1. aria2 недоступна / качается только в одно соединение?**
-При сбое RPC загрузчик автоматически деградирует до однопоточного HTTP с докачкой (в сообщении задачи — «aria2 недоступна»), загрузка при этом продолжается. Причин отсутствия многопоточности обычно две: **сеть** или **права доступа**. Значения по умолчанию `PUID=0` / `PGID=0` существуют именно для обхода проблем записи в общий том; при слишком строгих правах на хост-каталоги aria2 не может писать `.aria2`-файлы и том моделей — дайте пользователю контейнера запись в `./data/models` и `./data/aria2`. После исправления перезапустите загрузку: если сообщение «aria2 недоступна» исчезло — восстановлено; состояние контейнера видно в `docker compose ps` / `docker compose logs aria2`.
+При сбое RPC загрузчик автоматически деградирует до однопоточного HTTP с докачкой (в сообщении задачи — «aria2 недоступна»), загрузка при этом продолжается. Причин отсутствия многопоточности обычно две: **сеть** или **права доступа**. Значения по умолчанию `ARIA2_PUID=0` / `ARIA2_PGID=0` существуют именно для обхода проблем записи в общий том; при слишком строгих правах на хост-каталоги aria2 не может писать `.aria2`-файлы и том моделей — дайте пользователю контейнера запись в `./data/models` и `./data/aria2`. После исправления перезапустите загрузку: если сообщение «aria2 недоступна» исчезло — восстановлено; состояние контейнера видно в `docker compose ps` / `docker compose logs aria2`.
 
 **2. HF-модель отдаёт 401 / 403 (gated)?**
 Задайте `HF_TOKEN` (примите условия модели на HF и сгенерируйте токен) на странице настроек или в `.env` и убедитесь, что используемое зеркало поддерживает проброс токена (hf-mirror.com поддерживает). Для моделей, доступных только на ModelScope, используйте `auto` или явный источник `modelscope`.

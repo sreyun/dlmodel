@@ -14,7 +14,7 @@ const PAGE_TITLE = {
   tasks: "下载任务",
   library: "模型库",
   deploy: "模型部署",
-  services: "推理服务",
+  services: "引擎状态",
   settings: "设置",
 };
 
@@ -98,7 +98,7 @@ function pageHead(title, desc, actionsHtml = "") {
   return `
     <div class="page-head">
       <div>
-        <div class="eyebrow">MODEL HUB</div>
+        <div class="eyebrow">DLMODEL</div>
         <h1>${esc(title)}</h1>
         <p>${esc(desc)}</p>
       </div>
@@ -138,11 +138,67 @@ async function apiJson(path, opts = {}) {
   return data;
 }
 
+const FIELD_LABEL = {
+  name: "名称",
+  model: "模型",
+  port: "端口",
+  gpus: "GPU",
+  served_name: "对外模型名",
+  gpu_memory_utilization: "显存占用比例",
+  max_model_len: "最大上下文长度",
+  tensor_parallel_size: "张量并行数",
+  dtype: "精度",
+  quantization: "量化",
+  extra_args: "附加参数",
+  image: "镜像",
+  shm_size: "共享内存",
+  revision: "版本",
+  username: "用户名",
+  password: "密码",
+  download_concurrency: "下载并发任务数",
+  aria2_connections: "aria2 单文件连接数",
+  hf_endpoint: "Hugging Face 镜像地址",
+  ollama_base_url: "Ollama 服务地址",
+  vllm_base_url: "vLLM 服务地址",
+  max_tokens: "最大生成长度",
+};
+
+// FastAPI / pydantic validation items → one readable Chinese sentence each.
+function validationText(item) {
+  const field = Array.isArray(item.loc) ? item.loc[item.loc.length - 1] : "";
+  const label = FIELD_LABEL[field] || "";
+  let msg = String(item.msg || "").replace(/^Value error,\s*/, "");
+  const ctx = item.ctx || {};
+  const rules = [
+    [/greater than or equal to/i, () => `不能小于 ${ctx.ge}`],
+    [/less than or equal to/i, () => `不能大于 ${ctx.le}`],
+    [/greater than/i, () => `需大于 ${ctx.gt}`],
+    [/less than/i, () => `需小于 ${ctx.lt}`],
+    [/at most (\d+) character/i, () => `最多 ${ctx.max_length} 个字符`],
+    [/at least (\d+) character/i, () => `至少 ${ctx.min_length} 个字符`],
+    [/field required/i, () => "为必填项"],
+    [/valid integer/i, () => "需为整数"],
+    [/valid number/i, () => "需为数字"],
+    [/should match pattern/i, () => "格式不正确"],
+  ];
+  let matched = false;
+  for (const [re, text] of rules) {
+    if (re.test(msg)) {
+      msg = text();
+      matched = true;
+      break;
+    }
+  }
+  // Our own validators already answer in Chinese and name the field.
+  if (!matched && /[\u4e00-\u9fff]/.test(msg)) return msg;
+  return label ? `${label}${/^[A-Za-z]/.test(msg) ? "：" : ""}${msg}` : msg;
+}
+
 function errorMessage(data, fallback) {
   const detail = data && data.detail;
   if (typeof detail === "string") return detail;
   if (Array.isArray(detail)) {
-    return detail.map((item) => item.msg || JSON.stringify(item)).join("; ");
+    return detail.map((item) => (item && item.msg ? validationText(item) : JSON.stringify(item))).join("；");
   }
   if (detail != null) return JSON.stringify(detail);
   return fallback || "请求失败";
@@ -282,7 +338,13 @@ function destHint(name, source, target) {
   const model = (name || "").trim();
   if (!model) return "输入模型名称后可预览保存路径";
   if (target === "ollama") return `Ollama 模型库 · ${model}`;
-  return `hf/${model}`;
+  // Same rule as the backend: a bare name is stored under the "library" org.
+  return model.includes("/") ? `hf/${model}` : `hf/library/${model}`;
+}
+
+// "llama3.2" / "qwen3:0.6b": an Ollama library name, not an HF repo id.
+function looksLikeOllamaName(name) {
+  return /^[a-z0-9][a-z0-9._-]*(:[a-z0-9._-]+)?$/i.test((name || "").trim()) && !name.includes("/");
 }
 
 function pairWarning(source, target) {
@@ -354,6 +416,7 @@ async function guarded(fn, opts = {}) {
 
 function showLogin(message, prefillUser) {
   stopPoll();
+  settingsDirty = false; // edits cannot be saved from here; don't block reloads
   routeGen += 1;
   setNavVisible(false);
   document.title = "登录 · 模型下载与部署";
@@ -365,18 +428,18 @@ function showLogin(message, prefillUser) {
     <div class="login-shell">
       <div class="login-card">
         <section class="login-visual">
-          <div class="eyebrow" style="background:rgba(255,255,255,.12);color:#fff;">LOCAL MODEL OPS</div>
-          <h1>本机模型中心</h1>
+          <div class="eyebrow" style="background:rgba(255,255,255,.12);color:#fff;">DLMODEL</div>
+          <h1>模型下载与部署</h1>
           <p>一站完成模型下载、目录管理，并挂接 vLLM / Ollama。针对国内网络做了镜像与加速默认配置。</p>
           <ul>
             <li>只填模型名，自动选择国内镜像 / 魔搭 / HF 镜像</li>
-            <li>任务进度、速度、ETA 一眼可见</li>
+            <li>进度、速度、剩余时间一眼可见</li>
             <li>下载完成一键部署为 OpenAI 兼容 API</li>
           </ul>
         </section>
         <section class="login-form-pane">
           <h2>管理员登录</h2>
-          <p class="lead">使用 <span class="mono">.env</span> 中配置的用户名与密码登录（默认用户名 <span class="mono">admin</span>）。</p>
+          <p class="lead">使用管理员账号登录（在 <span class="mono">.env</span> 中配置）。</p>
           ${flash("error", message)}
           <form id="login-form">
             <label class="field">
@@ -465,17 +528,11 @@ function renderDownload(gen) {
     `
     ${pageHead(
       "下载模型",
-      "填写模型名即可；推荐「自动」源（已同步的模型走国内镜像，其次魔搭，最后 HF 镜像）。",
+      "输入模型名，点开始下载。不确定选哪个源就用「自动」。",
       btnLink("#/tasks", "查看任务"),
     )}
     <div id="dl-msg" aria-live="polite"></div>
     <div class="panel">
-      <div class="panel-title">
-        <div>
-          <h2>新建下载任务</h2>
-          <p>支持 Hugging Face、ModelScope、Ollama；目标可落盘到 vLLM 或 Ollama。</p>
-        </div>
-      </div>
       <form id="dl-form">
         <div class="form-grid">
           <label class="field full">
@@ -488,8 +545,8 @@ function renderDownload(gen) {
               <div class="choice-grid" id="source-choices">
                 <label class="choice"><input type="radio" name="source" value="auto" checked><strong>自动</strong><span>国内镜像优先，再魔搭 / HF 镜像</span></label>
                 <label class="choice"><input type="radio" name="source" value="modelscope"><strong>ModelScope</strong><span>魔搭社区直连</span></label>
-                <label class="choice"><input type="radio" name="source" value="huggingface"><strong>Hugging Face</strong><span>走国内镜像加速</span></label>
-                <label class="choice"><input type="radio" name="source" value="ollama"><strong>Ollama</strong><span>官方库 pull</span></label>
+                <label class="choice"><input type="radio" name="source" value="huggingface"><strong>Hugging Face</strong><span>经 HF 镜像下载</span></label>
+                <label class="choice"><input type="radio" name="source" value="ollama"><strong>Ollama</strong><span>Ollama 官方库</span></label>
               </div>
             </fieldset>
           </div>
@@ -497,8 +554,8 @@ function renderDownload(gen) {
             <fieldset class="choice-set">
               <legend>目标用途</legend>
               <div class="choice-grid" id="target-choices">
-                <label class="choice"><input type="radio" name="target" value="vllm" checked><strong>vLLM</strong><span>保存为 HF 目录布局</span></label>
-                <label class="choice"><input type="radio" name="target" value="ollama"><strong>Ollama</strong><span>写入 Ollama 模型目录</span></label>
+                <label class="choice"><input type="radio" name="target" value="vllm" checked><strong>vLLM</strong><span>用于 GPU 部署为 API</span></label>
+                <label class="choice"><input type="radio" name="target" value="ollama"><strong>Ollama</strong><span>用于 Ollama 本地运行</span></label>
               </div>
             </fieldset>
             <div id="pair-warn" class="pair-warn" hidden></div>
@@ -573,9 +630,16 @@ function renderDownload(gen) {
     const target = selected("target");
     hint.textContent = destHint(name.value, source, target);
     const warning = pairWarning(source, target);
+    // Soft tip (does not block submit): a bare Ollama-style name with the vLLM
+    // target would be looked up as an HF repo and usually fail.
+    const tip =
+      !warning && target === "vllm" && looksLikeOllamaName(name.value)
+        ? "这看起来是 Ollama 模型名。要用 Ollama 运行请把目标改为 Ollama；vLLM 需填「组织/模型」，如 Qwen/Qwen3-0.6B。"
+        : "";
     if (warn) {
-      warn.hidden = !warning;
-      warn.textContent = warning;
+      warn.hidden = !(warning || tip);
+      warn.textContent = warning || tip;
+      warn.classList.toggle("soft", !warning && Boolean(tip)); // a hint, not a blocker
     }
     if (submit && !submitting) submit.disabled = Boolean(warning);
     writeDraft();
@@ -661,13 +725,17 @@ function filterTasks(tasks, filter) {
   return tasks;
 }
 
-function taskCard(task) {
+// A card is two independently patched halves: the head (title, chips, buttons)
+// only changes with status / pending actions, the body (progress, speed, message)
+// changes every poll. Rewriting the whole list each second used to replace the
+// button under the cursor between mousedown and mouseup, swallowing clicks.
+function taskParts(task) {
   const canCancel = !TERMINAL.has(task.status);
   const canRetry = task.status === "failed" || task.status === "cancelled";
   const canPause = task.status === "queued" || task.status === "running";
   const canResume = task.status === "paused";
   const canDelete = TERMINAL.has(task.status) || task.status === "paused";
-  const canDeploy = task.status === "completed" && task.target === "vllm";
+  const canDeploy = task.status === "completed";
   const pct = progressPct(task);
   const showSpeed = task.status === "running" || task.status === "queued";
   const eta = showSpeed
@@ -698,17 +766,17 @@ function taskCard(task) {
   else if (task.status === "failed" || task.status === "completed") fillStyle = "width:100%";
   else if (task.status === "running") fillStyle = ""; // CSS sweep, bytes are moving
   else fillStyle = "width:0%";
-  const rightMeta = showSpeed
-    ? `${esc(fmtSpeed(task.speed_bps))}${eta ? ` · ETA ${eta}` : ""}`
-    : "";
   // "还剩多少" is the number that actually matters on a 200 GB pull, and it is the
   // quickest way to tell a real percentage from a stale one.
-  const remainText =
-    pct != null && (task.status === "running" || task.status === "queued")
-      ? `剩余 ${fmtBytes(
-          Math.max(Number(task.total_bytes) - Number(task.progress_bytes || 0), 0),
-        )}`
-      : "";
+  const remainText = [
+    showSpeed && task.speed_bps ? fmtSpeed(task.speed_bps) : "",
+    pct != null && showSpeed
+      ? `剩余 ${fmtBytes(Math.max(Number(task.total_bytes) - Number(task.progress_bytes || 0), 0))}`
+      : "",
+    eta ? (eta === "即将完成" ? eta : `${eta}后完成`) : "", // "约 2 分钟后完成"
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const showMsg =
     msg &&
     (task.status === "running" ||
@@ -716,7 +784,12 @@ function taskCard(task) {
       task.status === "paused" ||
       task.status === "failed" ||
       (task.status === "cancelled" && msg !== "任务已取消。"));
-  return `<article class="task-card status-${esc(task.status)} ${task.status === "running" ? "is-running" : ""}" data-id="${esc(task.id)}">
+  const cls = `task-card status-${task.status}${task.status === "running" ? " is-running" : ""}`;
+  const deployData =
+    task.target === "ollama"
+      ? `data-deploy-engine="ollama" data-deploy-model="${esc(task.name)}"`
+      : `data-deploy-engine="vllm" data-deploy-path="${esc(task.dest_path || "")}"`;
+  const head = `
     <div class="task-top">
       <div class="task-main">
         <div class="task-title-row">
@@ -726,18 +799,18 @@ function taskCard(task) {
         <div class="task-meta">
           <span class="chip">${esc(sourceLabel(task.source))} → ${esc(targetLabel(task.target))}</span>
           <span class="chip mono" title="${esc(task.id)}">#${esc(String(task.id).slice(0, 8))}</span>
-          ${rightMeta ? `<span class="chip muted-chip">${rightMeta}</span>` : ""}
         </div>
       </div>
       <div class="task-actions">
         ${canPause ? `<button type="button" data-act="pause" data-id="${esc(task.id)}" ${pendingActs.has(`pause:${task.id}`) ? "disabled" : ""} title="暂停下载（保留进度，可恢复）">暂停</button>` : ""}
-        ${canResume ? `<button type="button" class="primary" data-act="resume" data-id="${esc(task.id)}" ${pendingActs.has(`resume:${task.id}`) ? "disabled" : ""} title="恢复下载">继续</button>` : ""}
+        ${canResume ? `<button type="button" class="primary" data-act="resume" data-id="${esc(task.id)}" ${pendingActs.has(`resume:${task.id}`) ? "disabled" : ""} title="继续下载（从断点续传）">继续</button>` : ""}
         ${canCancel ? `<button type="button" data-act="cancel" data-id="${esc(task.id)}" ${pendingActs.has(`cancel:${task.id}`) ? "disabled" : ""} title="取消下载">取消</button>` : ""}
         ${canRetry ? `<button type="button" class="primary" data-act="retry" data-id="${esc(task.id)}" ${pendingActs.has(`retry:${task.id}`) ? "disabled" : ""} title="重新加入队列">重试</button>` : ""}
-        ${canDeploy ? `<button type="button" class="primary" data-act="deploy" data-id="${esc(task.id)}" data-name="${esc(task.name)}" title="把该模型部署为 OpenAI 兼容 API">部署</button>` : ""}
+        ${canDeploy ? `<button type="button" class="primary" data-act="deploy" data-id="${esc(task.id)}" ${deployData} title="把该模型部署为 OpenAI 兼容 API">部署</button>` : ""}
         ${canDelete ? `<button type="button" class="danger" data-act="delete" data-id="${esc(task.id)}" data-name="${esc(task.name)}" title="删除任务记录（不删模型文件）">删除</button>` : ""}
       </div>
-    </div>
+    </div>`;
+  const body = `
     <div class="progress-block">
       <div class="progress-row">
         <span>${esc(progressLabel(task))}</span>
@@ -745,8 +818,8 @@ function taskCard(task) {
       </div>
       <div class="progress-track"><div class="${fillClass}" style="${fillStyle}"></div></div>
     </div>
-    ${showMsg ? `<div class="task-message ${task.status === "failed" ? "error" : ""}">${esc(msg)}</div>` : ""}
-  </article>`;
+    ${showMsg ? `<div class="task-message ${task.status === "failed" ? "error" : ""}">${esc(msg)}</div>` : ""}`;
+  return { cls, head, body };
 }
 
 function tasksFingerprint(tasks, filter) {
@@ -768,7 +841,7 @@ function renderTaskFilterBar(counts) {
     ["active", "进行中", counts.queued + counts.running + counts.paused],
     ["paused", "已暂停", counts.paused],
     ["done", "已完成", counts.completed],
-    ["issue", "失败/取消", counts.failed + counts.cancelled],
+    ["issue", "失败 / 取消", counts.failed + counts.cancelled],
   ];
   return items
     .map(
@@ -787,16 +860,43 @@ function paintTaskList(tasks) {
   const body = $("task-list");
   if (!body) return;
   const filtered = filterTasks(tasks, taskFilter);
-  setHtml(
-    body,
-    filtered.length
-      ? filtered.map(taskCard).join("")
-      : `<div class="empty"><strong>没有符合条件的任务</strong>${
-          taskFilter === "all"
-            ? "去「下载」页提交第一个模型。"
-            : "切换筛选，或新建下载任务。"
-        }</div>`,
-  );
+  if (!filtered.length) {
+    setHtml(
+      body,
+      `<div class="empty"><strong>没有符合条件的任务</strong>${
+        taskFilter === "all" ? "去「下载」页提交第一个模型。" : "切换筛选，或新建下载任务。"
+      }</div>`,
+    );
+    return;
+  }
+  body.querySelector(":scope > .empty")?.remove();
+  const seen = new Set();
+  filtered.forEach((task, index) => {
+    seen.add(String(task.id));
+    let card = body.querySelector(`:scope > article[data-id="${CSS.escape(String(task.id))}"]`);
+    if (!card) {
+      card = document.createElement("article");
+      card.setAttribute("data-id", task.id);
+      card.innerHTML = `<div class="task-head"></div><div class="task-body"></div>`;
+    }
+    const ref = body.children[index];
+    if (ref !== card) body.insertBefore(card, ref || null);
+    const parts = taskParts(task);
+    if (card.className !== parts.cls) card.className = parts.cls;
+    const head = card.querySelector(":scope > .task-head");
+    const tbody = card.querySelector(":scope > .task-body");
+    if (head.dataset.html !== parts.head) {
+      head.innerHTML = parts.head;
+      head.dataset.html = parts.head;
+    }
+    if (tbody.dataset.html !== parts.body) {
+      tbody.innerHTML = parts.body;
+      tbody.dataset.html = parts.body;
+    }
+  });
+  [...body.children].forEach((child) => {
+    if (!seen.has(child.getAttribute("data-id"))) child.remove();
+  });
 }
 
 async function refreshTasks(gen) {
@@ -819,19 +919,6 @@ async function refreshTasks(gen) {
       else if (hasOk && Date.now() > taskFlashUntil) clearFlash("task-error");
     }
     const counts = taskSummary(tasks);
-    const stats = $("task-stats");
-    if (stats) {
-      setHtml(
-        stats,
-        `
-        <button type="button" class="stat clickable ${taskFilter === "active" ? "selected" : ""}" data-filter="active"><div class="label">进行中</div><div class="value accent">${counts.running + counts.queued + counts.paused}</div></button>
-        <div class="stat"><div class="label">排队中</div><div class="value">${counts.queued}</div></div>
-        <button type="button" class="stat clickable ${taskFilter === "paused" ? "selected" : ""}" data-filter="paused"><div class="label">已暂停</div><div class="value">${counts.paused}</div></button>
-        <button type="button" class="stat clickable ${taskFilter === "done" ? "selected" : ""}" data-filter="done"><div class="label">已完成</div><div class="value ok">${counts.completed}</div></button>
-        <button type="button" class="stat clickable ${taskFilter === "issue" ? "selected" : ""}" data-filter="issue"><div class="label">失败 / 取消</div><div class="value danger">${counts.failed + counts.cancelled}</div></button>
-      `,
-      );
-    }
     const filters = $("task-filters");
     if (filters) setHtml(filters, renderTaskFilterBar(counts));
     const clearBtn = $("clear-completed");
@@ -911,11 +998,10 @@ function renderTasks(gen) {
     `
     ${pageHead(
       "下载任务",
-      "查看进度；已完成 / 失败 / 已取消均可删除记录。任务与配置保存在本地 SQLite，重启后继续。",
+      "查看下载进度。服务重启后，未完成的任务会自动继续。",
       `${btnLink("#/download", "新建下载", true)}`,
     )}
     <div id="task-error" aria-live="polite">${pending ? flash("ok", pending) : ""}</div>
-    <div class="stats" id="task-stats"></div>
     <div class="task-toolbar">
       <div class="filter-bar" id="task-filters" role="group" aria-label="任务筛选"></div>
       <div class="toolbar-right">
@@ -950,14 +1036,6 @@ function renderTasks(gen) {
     refreshTasks(gen);
   };
 
-  const stats = $("task-stats");
-  if (stats) {
-    stats.addEventListener("click", (event) => {
-      const btn = event.target.closest("[data-filter]");
-      if (!btn || !stillOn("tasks", gen)) return;
-      applyFilter(btn.getAttribute("data-filter"));
-    });
-  }
   const filters = $("task-filters");
   if (filters) {
     filters.addEventListener("click", (event) => {
@@ -1004,7 +1082,14 @@ function renderTasks(gen) {
       const id = btn.getAttribute("data-id");
       const act = btn.getAttribute("data-act");
       if (act === "deploy") {
-        sessionStorage.setItem(DEPLOY_MODEL_KEY, `hf/${btn.getAttribute("data-name") || ""}`);
+        sessionStorage.setItem(
+          DEPLOY_MODEL_KEY,
+          JSON.stringify({
+            engine: btn.getAttribute("data-deploy-engine") || "vllm",
+            path: btn.getAttribute("data-deploy-path") || "",
+            model: btn.getAttribute("data-deploy-model") || "",
+          }),
+        );
         location.hash = "#/deploy";
         return;
       }
@@ -1122,7 +1207,7 @@ function renderLibrary(gen) {
     `
     ${pageHead(
       "模型库",
-      "浏览已下载的 HF 布局权重，核对占用并按需清理。",
+      "已下载、可用于 vLLM 部署的模型：一键部署、复制路径或删除。",
       `${btnLink("#/download", "去下载", true)}<button type="button" id="lib-refresh">刷新</button>`,
     )}
     <div id="lib-msg" aria-live="polite"></div>
@@ -1172,7 +1257,10 @@ function renderLibrary(gen) {
     body.addEventListener("click", async (event) => {
       const deployBtn = event.target.closest("button[data-deploy]");
       if (deployBtn && stillOn("library", gen)) {
-        sessionStorage.setItem(DEPLOY_MODEL_KEY, deployBtn.getAttribute("data-deploy") || "");
+        sessionStorage.setItem(
+          DEPLOY_MODEL_KEY,
+          JSON.stringify({ engine: "vllm", id: deployBtn.getAttribute("data-deploy") || "" }),
+        );
         location.hash = "#/deploy";
         return;
       }
@@ -1223,7 +1311,7 @@ function renderServices(gen) {
   setHtml(
     root,
     `
-    ${pageHead("推理服务", "检查 Ollama / vLLM，拉取模型或复制启动命令。")}
+    ${pageHead("引擎状态", "检查 Ollama / vLLM 是否可达；也可拉取 Ollama 模型或生成 vLLM 启动命令。一键部署请用「部署」页。")}
     <div class="service-grid">
       <section class="service-card">
         <div class="service-top">
@@ -1436,16 +1524,6 @@ function renderServices(gen) {
   }
 
   hydrateLibraryPaths();
-  const preset = sessionStorage.getItem("dlmodel_vllm_model");
-  if (preset) {
-    sessionStorage.removeItem("dlmodel_vllm_model");
-    const modelEl = $("vllm-model");
-    if (modelEl) {
-      modelEl.value = preset;
-      modelEl.focus();
-    }
-    showFlash("vllm-msg", "ok", "已填入模型库路径，可生成启动命令");
-  }
   loadOllama();
   loadVllm();
 }
@@ -1457,41 +1535,41 @@ function renderSettings(gen) {
   setHtml(
     root,
     `
-    ${pageHead("设置", "镜像、鉴权、并发、推理地址与机器人推送。空 Token/Webhook 不覆盖；可显式清除。")}
+    ${pageHead("设置", "下载源、并发、引擎地址和消息推送。")}
     <div id="set-msg" aria-live="polite"></div>
     <form id="set-form" class="settings-sections">
       <p id="set-loading" class="panel muted">正在加载当前配置…</p>
       <fieldset id="set-fields" disabled class="settings-sections" style="border:0;padding:0;margin:0;">
       <section class="panel section-card">
         <h3>镜像与鉴权</h3>
-        <p class="lead">国内默认走 hf-mirror；Token 仅在填写新值时更新。</p>
+        <p class="lead">访问 Hugging Face 的镜像地址与 Token。已保存的 Token 留空即保持不变。</p>
         <div class="form-grid">
           <label class="field full"><span>Hugging Face 镜像地址</span><input id="hf_endpoint" autocomplete="off" required></label>
-          <label class="field">
-            <span>HF Token（留空表示不修改）</span>
-            <input id="hf_token" type="password" autocomplete="new-password" placeholder="未修改">
+          <div class="field">
+            <label class="field-name" for="hf_token">HF Token</label>
+            <input id="hf_token" type="password" autocomplete="new-password" placeholder="粘贴 Token">
             <span id="hf_token_hint" class="hint"></span>
-            <label class="checkbox-row"><input type="checkbox" id="clear_hf_token"> 清除已保存的 HF Token</label>
-          </label>
-          <label class="field">
-            <span>ModelScope Token（留空表示不修改）</span>
-            <input id="modelscope_api_token" type="password" autocomplete="new-password" placeholder="未修改">
+            <label class="checkbox-row" data-clear-row hidden><input type="checkbox" id="clear_hf_token"> 清除已保存的 HF Token</label>
+          </div>
+          <div class="field">
+            <label class="field-name" for="modelscope_api_token">ModelScope Token</label>
+            <input id="modelscope_api_token" type="password" autocomplete="new-password" placeholder="粘贴 Token">
             <span id="ms_token_hint" class="hint"></span>
-            <label class="checkbox-row"><input type="checkbox" id="clear_modelscope_api_token"> 清除已保存的 ModelScope Token</label>
-          </label>
+            <label class="checkbox-row" data-clear-row hidden><input type="checkbox" id="clear_modelscope_api_token"> 清除已保存的 ModelScope Token</label>
+          </div>
         </div>
       </section>
       <section class="panel section-card">
         <h3>下载加速</h3>
-        <p class="lead">控制任务并发与 aria2 单文件连接数。并发变更会立即调整工作线程。</p>
+        <p class="lead">同时下载的任务数与单文件连接数，保存后立即生效。</p>
         <div class="form-grid">
           <label class="field"><span>下载并发任务数</span><input id="download_concurrency" type="number" min="1" max="32" step="1" required></label>
           <label class="field"><span>aria2 单文件连接数</span><input id="aria2_connections" type="number" min="1" max="64" step="1" required></label>
         </div>
       </section>
       <section class="panel section-card">
-        <h3>推理连接</h3>
-        <p class="lead">可指向本机 compose profile，或远程已有服务。</p>
+        <h3>引擎地址</h3>
+        <p class="lead">Ollama / vLLM 的访问地址，本机或远程均可。</p>
         <div class="form-grid">
           <label class="field"><span>Ollama 服务地址</span><input id="ollama_base_url" autocomplete="off" required></label>
           <label class="field"><span>vLLM 服务地址</span><input id="vllm_base_url" autocomplete="off" required></label>
@@ -1499,29 +1577,29 @@ function renderSettings(gen) {
       </section>
       <section class="panel section-card">
         <h3>消息推送</h3>
-        <p class="lead">配置钉钉 / 飞书 / 企业微信机器人 Webhook。状态变更时推送摘要（进度、速率、预计剩余）。Webhook 保存在本地 SQLite；刷新后输入框留空表示「不修改」，下方会显示已保存的脱敏地址。</p>
+        <p class="lead">按下方勾选的时机推送到群机器人。</p>
         <div class="form-grid">
-          <label class="field full">
-            <span>钉钉机器人 Webhook（留空表示不修改）</span>
-            <input id="notify_dingtalk_webhook" type="password" autocomplete="new-password" placeholder="粘贴新 Webhook；已保存时留空即可">
+          <div class="field full">
+            <label class="field-name" for="notify_dingtalk_webhook">钉钉机器人 Webhook</label>
+            <input id="notify_dingtalk_webhook" type="password" autocomplete="new-password" placeholder="粘贴 Webhook 地址">
             <span id="dingtalk_webhook_preview" class="secret-preview" hidden></span>
             <span id="dingtalk_webhook_hint" class="hint"></span>
-            <label class="checkbox-row"><input type="checkbox" id="clear_notify_dingtalk_webhook"> 清除钉钉 Webhook</label>
-          </label>
-          <label class="field full">
-            <span>飞书机器人 Webhook（留空表示不修改）</span>
-            <input id="notify_feishu_webhook" type="password" autocomplete="new-password" placeholder="粘贴新 Webhook；已保存时留空即可">
+            <label class="checkbox-row" data-clear-row hidden><input type="checkbox" id="clear_notify_dingtalk_webhook"> 清除钉钉 Webhook</label>
+          </div>
+          <div class="field full">
+            <label class="field-name" for="notify_feishu_webhook">飞书机器人 Webhook</label>
+            <input id="notify_feishu_webhook" type="password" autocomplete="new-password" placeholder="粘贴 Webhook 地址">
             <span id="feishu_webhook_preview" class="secret-preview" hidden></span>
             <span id="feishu_webhook_hint" class="hint"></span>
-            <label class="checkbox-row"><input type="checkbox" id="clear_notify_feishu_webhook"> 清除飞书 Webhook</label>
-          </label>
-          <label class="field full">
-            <span>企业微信机器人 Webhook（留空表示不修改）</span>
-            <input id="notify_wecom_webhook" type="password" autocomplete="new-password" placeholder="粘贴新 Webhook；已保存时留空即可">
+            <label class="checkbox-row" data-clear-row hidden><input type="checkbox" id="clear_notify_feishu_webhook"> 清除飞书 Webhook</label>
+          </div>
+          <div class="field full">
+            <label class="field-name" for="notify_wecom_webhook">企业微信机器人 Webhook</label>
+            <input id="notify_wecom_webhook" type="password" autocomplete="new-password" placeholder="粘贴 Webhook 地址">
             <span id="wecom_webhook_preview" class="secret-preview" hidden></span>
             <span id="wecom_webhook_hint" class="hint"></span>
-            <label class="checkbox-row"><input type="checkbox" id="clear_notify_wecom_webhook"> 清除企业微信 Webhook</label>
-          </label>
+            <label class="checkbox-row" data-clear-row hidden><input type="checkbox" id="clear_notify_wecom_webhook"> 清除企业微信 Webhook</label>
+          </div>
         </div>
         <div class="notify-events">
           <span class="field-label">推送时机</span>
@@ -1579,6 +1657,16 @@ function renderSettings(gen) {
     ],
   ];
 
+  // Saved / not saved is carried by the placeholder; the clear box only appears
+  // when there is something to clear (one place says it instead of four).
+  const applySecretState = (inputId, configured, kind) => {
+    const input = $(inputId);
+    if (!input) return;
+    input.placeholder = configured ? "已保存，留空保持不变" : kind === "Webhook" ? "粘贴 Webhook 地址" : "粘贴 Token";
+    const row = input.parentElement && input.parentElement.querySelector("[data-clear-row]");
+    if (row) row.hidden = !configured;
+  };
+
   const applyWebhookHints = (data) => {
     webhookHints.forEach(([hintId, previewId, setKey, previewKey, label]) => {
       const hint = $(hintId);
@@ -1588,16 +1676,14 @@ function renderSettings(gen) {
       if (preview) {
         if (configured && masked) {
           preview.hidden = false;
-          preview.textContent = `已保存：${masked}`;
+          preview.textContent = `当前：${masked}`;
         } else {
           preview.hidden = true;
           preview.textContent = "";
         }
       }
-      if (!hint) return;
-      hint.textContent = configured
-        ? `当前已配置${label} Webhook（刷新后输入框留空是正常的；输入新值才会覆盖）`
-        : `当前未配置${label} Webhook`;
+      if (hint) hint.textContent = "";
+      applySecretState(`notify_${hintId.replace("_webhook_hint", "")}_webhook`, configured, "Webhook");
     });
   };
 
@@ -1624,18 +1710,8 @@ function renderSettings(gen) {
           const el = $(key);
           if (el) el.checked = Boolean(data[key]);
         });
-        const hfHint = $("hf_token_hint");
-        const msHint = $("ms_token_hint");
-        if (hfHint) {
-          hfHint.textContent = data.hf_token_set
-            ? "当前已配置 HF Token（输入新值才会覆盖）"
-            : "当前未配置 HF Token";
-        }
-        if (msHint) {
-          msHint.textContent = data.modelscope_api_token_set
-            ? "当前已配置 ModelScope Token（输入新值才会覆盖）"
-            : "当前未配置 ModelScope Token";
-        }
+        applySecretState("hf_token", data.hf_token_set, "Token");
+        applySecretState("modelscope_api_token", data.modelscope_api_token_set, "Token");
         applyWebhookHints(data);
         const loading = $("set-loading");
         if (loading) loading.remove();
@@ -1679,19 +1755,22 @@ function renderSettings(gen) {
             body: JSON.stringify(payload),
           });
           if (!stillOn("settings", gen)) return;
-          const parts = Object.entries(result.results || {}).map(
-            ([ch, status]) => `${ch}: ${status}`,
+          const names = { dingtalk: "钉钉", feishu: "飞书", wecom: "企业微信" };
+          const entries = Object.entries(result.results || {});
+          const sent = entries.filter(([, status]) => status === "ok");
+          const failed = entries.filter(([, status]) => status !== "ok" && status !== "未配置");
+          const parts = entries.map(
+            ([ch, status]) => `${names[ch] || ch}：${status === "ok" ? "成功" : status}`,
           );
-          const bad = Object.values(result.results || {}).filter(
-            (status) => status !== "ok" && status !== "未配置",
-          );
-          showFlash(
-            "set-msg",
-            bad.length ? "error" : "ok",
-            parts.length
-              ? `测试已发送（${parts.join("；")}）。若使用了表单中的新 Webhook，请记得点「保存设置」。`
-              : "测试已发送",
-          );
+          if (!sent.length && !failed.length) {
+            showFlash("set-msg", "error", "没有可测试的 Webhook，请先填写至少一个。");
+          } else {
+            showFlash(
+              "set-msg",
+              failed.length ? "error" : "ok",
+              `${parts.join("；")}。新填写的地址需点「保存设置」才会生效。`,
+            );
+          }
         },
         { gen, page: "settings", flashId: "set-msg" },
       );
@@ -1778,18 +1857,8 @@ function renderSettings(gen) {
           if (el) el.value = "";
           if (clearEl) clearEl.checked = false;
         });
-        const hfHint = $("hf_token_hint");
-        const msHint = $("ms_token_hint");
-        if (hfHint) {
-          hfHint.textContent = saved.hf_token_set
-            ? "当前已配置 HF Token（输入新值才会覆盖）"
-            : "当前未配置 HF Token";
-        }
-        if (msHint) {
-          msHint.textContent = saved.modelscope_api_token_set
-            ? "当前已配置 ModelScope Token（输入新值才会覆盖）"
-            : "当前未配置 ModelScope Token";
-        }
+        applySecretState("hf_token", saved.hf_token_set, "Token");
+        applySecretState("modelscope_api_token", saved.modelscope_api_token_set, "Token");
         applyWebhookHints(saved);
         boolFields.forEach((key) => {
           const el = $(key);
@@ -1799,7 +1868,7 @@ function renderSettings(gen) {
         showFlash(
           "set-msg",
           "ok",
-          "设置已保存到本地数据库；刷新后仍会保留（Webhook 以脱敏地址显示）。",
+          "设置已保存。",
         );
       },
       { gen, page: "settings", flashId: "set-msg" },
@@ -1914,9 +1983,9 @@ function deployDetailHtml(dep) {
     : `<div class="kv-row"><span class="kv-label">API Key</span><span class="hint">Ollama 不校验密钥（客户端可填任意值）。随附的 Ollama 默认只监听本机（OLLAMA_BIND=127.0.0.1）；对外交付需改为 0.0.0.0，并置于带鉴权的网关之后。</span></div>`;
   return `
     <div class="dep-tabs" role="tablist">
-      <button type="button" role="tab" class="filter-chip active" data-tab="deliver">交付信息</button>
-      <button type="button" role="tab" class="filter-chip" data-tab="test">在线测试</button>
-      ${isVllm ? `<button type="button" role="tab" class="filter-chip" data-tab="logs">运行日志</button>` : ""}
+      <button type="button" role="tab" class="filter-chip active" data-tab="deliver" aria-selected="true">交付信息</button>
+      <button type="button" role="tab" class="filter-chip" data-tab="test" aria-selected="false">在线测试</button>
+      ${isVllm ? `<button type="button" role="tab" class="filter-chip" data-tab="logs" aria-selected="false">运行日志</button>` : ""}
     </div>
     <div class="dep-pane" data-pane="deliver">
       <div class="kv-row"><span class="kv-label">Base URL</span><code class="mono kv-value">${esc(deployBaseUrl(dep))}</code><button type="button" data-copy-text="${esc(deployBaseUrl(dep))}">复制</button></div>
@@ -1973,7 +2042,7 @@ function deployFormHtml() {
           <label class="field"><span>精度</span><select id="dep-dtype"><option value="auto">auto（推荐）</option><option>bfloat16</option><option>float16</option><option>half</option><option>float32</option></select></label>
           <label class="field"><span>量化</span><select id="dep-quant"><option value="">不量化 / 自动识别</option><option>awq</option><option>gptq</option><option>fp8</option><option>bitsandbytes</option><option>gguf</option><option>compressed-tensors</option></select></label>
           <label class="field"><span>共享内存</span><input id="dep-shm" value="8g" maxlength="8"></label>
-          <label class="field full"><span>vLLM 镜像</span><input id="dep-image" maxlength="256" placeholder="${esc(caps.vllm_image || "vllm/vllm-openai:latest")}"></label>
+          <label class="field full"><span>vLLM 镜像</span><input id="dep-image" maxlength="256" placeholder="${esc(caps.vllm_image || "vllm/vllm-openai:v0.11.2")}"></label>
           <label class="field full"><span>附加参数（可选）</span><input id="dep-extra" maxlength="2000" placeholder="--enable-prefix-caching --max-num-seqs 64"></label>
         </div>
         <label class="checkbox-row"><input type="checkbox" id="dep-trust"> 信任远程代码（--trust-remote-code，仅对可信模型开启）</label>
@@ -1988,7 +2057,7 @@ function deployCapsNotice(caps) {
       ? `<div class="flash info">Docker 中未检测到 NVIDIA 运行时；若 vLLM 部署报 GPU 错误，请在宿主机安装 NVIDIA Container Toolkit。</div>`
       : "";
   }
-  return `<div class="flash info"><strong>vLLM 部署未启用。</strong>${esc(caps.docker_detail || "")}。在 <code>.env</code> 加一行 <code>COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml</code> 后执行 <code>docker compose up -d</code> 即可启用（会把 Docker socket 挂载给 web，详见 README「模型部署」）。Ollama 部署无需此项。</div>`;
+  return `<div class="flash info"><strong>vLLM 部署未启用：</strong>${esc(caps.docker_detail || "未挂载 Docker socket")}。在 <code>.env</code> 加两行 <code>COMPOSE_PATH_SEPARATOR=:</code> 与 <code>COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml</code>，再执行 <code>docker compose up -d</code>。详见 README「模型部署」；Ollama 部署无需此步。</div>`;
 }
 
 function renderDeploy(gen) {
@@ -2014,9 +2083,18 @@ function renderDeploy(gen) {
   const formPanel = $("dep-form-panel");
   let modelsCache = { vllm: null, ollama: null };
   let modelsReq = 0;
+  // Model handed over from the library / a finished task: {engine, id?, path?, model?}.
+  let handoff = null;
+  try {
+    handoff = JSON.parse(sessionStorage.getItem(DEPLOY_MODEL_KEY) || "null");
+  } catch {
+    handoff = null;
+  }
+  sessionStorage.removeItem(DEPLOY_MODEL_KEY);
   const pendingActs = new Map(); // deployment id -> action in flight (survives repaints)
   let refreshing = false;
   let refreshSeq = 0; // only the newest response may paint
+  let lastPollError = "";
 
   const loadModels = async (engine) => {
     const select = $("dep-model");
@@ -2027,13 +2105,16 @@ function renderDeploy(gen) {
       if (!modelsCache[engine]) {
         modelsCache[engine] =
           engine === "vllm"
-            ? (await apiJson("/api/models")).map((m) => ({ value: m.id, label: `${m.name}（${fmtBytes(m.size_bytes)}）` }))
+            ? (await apiJson("/api/models")).map((m) => ({ value: m.id, path: m.path, label: `${m.name}（${fmtBytes(m.size_bytes)}）` }))
             : (await apiJson("/api/services/ollama/models")).map((m) => ({ value: m.name, label: `${m.name}${m.size ? `（${fmtBytes(m.size)}）` : ""}` }));
       }
     } catch (err) {
       modelsCache[engine] = null;
+      const msg = networkMessage(err);
+      if (msg === "unauthorized") return showLogin("登录已过期，请重新登录。");
       if (!stillOn("deploy", gen) || req !== modelsReq) return;
-      select.innerHTML = `<option value="">加载失败：${esc(networkMessage(err))}</option>`;
+      const where = engine === "ollama" ? "加载 Ollama 模型失败" : "加载模型库失败";
+      select.innerHTML = `<option value="">${esc(where)}：${esc(msg)}${engine === "ollama" ? "（请到「引擎」页检查地址）" : ""}</option>`;
       return;
     }
     // A slower answer for the engine the user already switched away from must
@@ -2043,9 +2124,27 @@ function renderDeploy(gen) {
     select.innerHTML = items.length
       ? items.map((m) => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join("")
       : `<option value="">${engine === "vllm" ? "模型库为空：先下载一个 vLLM 目标的模型" : "Ollama 中还没有模型：先在下载页拉取"}</option>`;
-    const wanted = sessionStorage.getItem(DEPLOY_MODEL_KEY);
-    if (wanted && engine === "vllm" && items.some((m) => m.value === wanted)) select.value = wanted;
-    sessionStorage.removeItem(DEPLOY_MODEL_KEY);
+    if (handoff && handoff.engine === engine && items.length) {
+      const want = handoff;
+      handoff = null; // one-shot: later engine switches start from a clean list
+      const hit = items.find(
+        (m) =>
+          (want.id && m.value === want.id) ||
+          (want.path && m.path === want.path) ||
+          (want.model &&
+            [want.model, want.model.replace(/^library\//, "")].some(
+              (name) => m.value === name || m.value === `${name}:latest`,
+            )),
+      );
+      if (hit) {
+        select.value = hit.value;
+      } else {
+        // Never let the first option silently stand in for the requested model.
+        select.insertAdjacentHTML("afterbegin", `<option value="">请选择模型</option>`);
+        select.value = "";
+        showFlash("dep-msg", "error", "未在列表中找到该模型（可能已被删除或移动），请手动选择。");
+      }
+    }
   };
 
   const currentEngine = () => {
@@ -2064,6 +2163,10 @@ function renderDeploy(gen) {
   const openForm = () => {
     setHtml(formPanel, deployFormHtml());
     formPanel.hidden = false;
+    if (handoff) {
+      const radio = formPanel.querySelector(`input[name="engine"][value="${handoff.engine === "ollama" ? "ollama" : "vllm"}"]`);
+      if (radio && !radio.disabled) radio.checked = true;
+    }
     formPanel.querySelectorAll('input[name="engine"]').forEach((r) => r.addEventListener("change", syncEngine));
     syncEngine();
     $("dep-cancel").addEventListener("click", () => {
@@ -2128,7 +2231,7 @@ function renderDeploy(gen) {
     if (!deps.length) {
       setHtml(
         list,
-        `<div class="empty"><strong>还没有部署</strong>点击右上角「新建部署」，或在模型库里点模型的「部署」。</div>`,
+        `<div class="empty"><strong>还没有部署</strong>点「新建部署」，或在模型库、已完成的任务上点「部署」。</div>`,
       );
       return;
     }
@@ -2169,10 +2272,19 @@ function renderDeploy(gen) {
       const deps = await apiJson("/api/deployments");
       if (!stillOn("deploy", gen) || seq !== refreshSeq) return;
       paint(deps);
+      // The poll recovered: drop the error it left (other messages stay).
+      const box = $("dep-msg");
+      if (box && lastPollError && box.textContent.includes(lastPollError)) clearFlash("dep-msg");
+      lastPollError = "";
     } catch (err) {
       const msg = networkMessage(err);
       if (msg === "unauthorized") return showLogin("登录已过期，请重新登录。");
-      if (stillOn("deploy", gen)) showFlash("dep-msg", "error", msg);
+      const box = $("dep-msg");
+      lastPollError = msg;
+      // Same failure every 3 s: don't re-announce it (and keep other messages).
+      if (stillOn("deploy", gen) && !(box && box.textContent.includes(msg))) {
+        showFlash("dep-msg", "error", msg);
+      }
     } finally {
       if (seq === refreshSeq) refreshing = false;
     }
@@ -2201,7 +2313,9 @@ function renderDeploy(gen) {
       box.textContent = data.logs || "（暂无日志）";
       box.scrollTop = box.scrollHeight;
     } catch (err) {
-      box.textContent = `获取日志失败：${networkMessage(err)}`;
+      const msg = networkMessage(err);
+      if (msg === "unauthorized") return showLogin("登录已过期，请重新登录。");
+      box.textContent = `获取日志失败：${msg}`;
     }
   };
 
@@ -2229,12 +2343,16 @@ function renderDeploy(gen) {
       ].filter(Boolean);
       out.innerHTML = `<div class="chat-reply">${esc(data.content || "（空回复）")}</div><p class="hint">${esc(stats.join(" · "))}</p>`;
     } catch (err) {
-      out.innerHTML = `<div class="task-message error">${esc(networkMessage(err))}</div>`;
+      const msg = networkMessage(err);
+      if (msg === "unauthorized") return showLogin("登录已过期，请重新登录。");
+      out.innerHTML = `<div class="task-message error">${esc(msg)}</div>`;
     } finally {
       if (document.body.contains(btn)) setBusy(btn, false);
     }
   };
 
+  // Until the capability check answers, the form would show vLLM as unavailable.
+  setBusy($("dep-new"), true, "检查环境…");
   $("dep-new").addEventListener("click", () => (formPanel.hidden ? openForm() : formPanel.scrollIntoView({ block: "nearest" })));
 
   list.addEventListener("submit", (event) => {
@@ -2266,7 +2384,10 @@ function renderDeploy(gen) {
     const tab = event.target.closest("button[data-tab]");
     if (tab) {
       const name = tab.getAttribute("data-tab");
-      card.querySelectorAll("button[data-tab]").forEach((b) => b.classList.toggle("active", b === tab));
+      card.querySelectorAll("button[data-tab]").forEach((b) => {
+        b.classList.toggle("active", b === tab);
+        b.setAttribute("aria-selected", String(b === tab));
+      });
       card.querySelectorAll(".dep-pane").forEach((p) => (p.hidden = p.getAttribute("data-pane") !== name));
       if (name === "logs") loadLogs(card, id);
       return;
@@ -2314,8 +2435,23 @@ function renderDeploy(gen) {
     }
     if (!stillOn("deploy", gen)) return;
     setHtml($("dep-caps"), deployCapsNotice(deployCaps));
+    const newBtn = $("dep-new");
+    if (newBtn) setBusy(newBtn, false);
     await refresh();
-    if (sessionStorage.getItem(DEPLOY_MODEL_KEY)) openForm();
+    if (handoff && handoff.engine !== "ollama" && !(deployCaps && deployCaps.docker)) {
+      // vLLM model, vLLM deployments off: explain instead of a silent Ollama form.
+      handoff = null;
+      showFlash(
+        "dep-msg",
+        "error",
+        deployCaps
+          ? "该模型需用 vLLM 部署，当前未启用：按下方说明开启后再部署。"
+          : "无法检测部署环境（网络或服务异常），请刷新重试。",
+      );
+      $("dep-caps")?.scrollIntoView({ block: "nearest" });
+    } else if (handoff) {
+      openForm();
+    }
     if (stillOn("deploy", gen)) pollTimer = setInterval(() => refresh(), 3000);
   })();
 }
@@ -2360,7 +2496,10 @@ async function boot() {
   const signout = $("signout");
   if (signout) {
     signout.addEventListener("click", async () => {
-      if (!confirm("确认退出登录？所有已登录的浏览器都会一并退出。")) return;
+      const question = settingsDirty
+        ? "设置尚未保存，退出后修改会丢失。确认退出登录？"
+        : "确认退出登录？所有已登录的浏览器都会一并退出。";
+      if (!confirm(question)) return;
       try {
         // Server-side logout revokes the session even if a copy of it leaked.
         await api("/api/auth/logout", { method: "POST" });
@@ -2380,6 +2519,12 @@ async function boot() {
       }
     });
   }
+  // Reload / tab close would drop unsaved settings without the hash-route guard.
+  window.addEventListener("beforeunload", (event) => {
+    if (!settingsDirty) return;
+    event.preventDefault();
+    event.returnValue = "";
+  });
   window.addEventListener("hashchange", () => {
     if ($("nav") && $("nav").hidden) return;
     route();

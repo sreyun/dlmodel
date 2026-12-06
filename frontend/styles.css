@@ -201,30 +201,6 @@ nav a.active {
   backdrop-filter: blur(8px);
 }
 
-button.stat,
-.stat.clickable {
-  display: block;
-  width: 100%;
-  text-align: left;
-  cursor: pointer;
-  font: inherit;
-  color: inherit;
-  transition: 0.15s ease;
-}
-
-button.stat:hover,
-.stat.clickable:hover {
-  border-color: var(--line-hover);
-  transform: translateY(-1px);
-}
-
-button.stat.selected,
-.stat.clickable.selected {
-  border-color: var(--accent-line);
-  background: linear-gradient(180deg, #f4fbfa, #ffffff);
-  box-shadow: inset 0 -2px 0 var(--accent-2), var(--shadow-sm);
-}
-
 .stat .label { color: var(--muted); font-size: 0.75rem; }
 .stat .value {
   margin-top: 2px;
@@ -312,12 +288,14 @@ button.stat.selected,
 .choice:has(input:disabled) { opacity: 0.55; cursor: not-allowed; transform: none; }
 .choice:has(input:disabled):hover { border-color: var(--line); }
 
-label.field {
+label.field,
+div.field {
   display: block;
   margin: 0;
 }
 
-label.field > span {
+label.field > span,
+.field > .field-name {
   display: block;
   margin-bottom: 6px;
   color: var(--muted);
@@ -326,13 +304,14 @@ label.field > span {
 }
 
 /* Helper text under a field: secondary, not another label. */
-label.field > span.hint {
+.field > span.hint {
+  display: block;
   margin: 5px 0 0;
   font-size: 0.78rem;
   font-weight: 400;
 }
-label.field > span.hint:empty { display: none; }
-label.field > span.secret-preview { margin-bottom: 0; font-weight: 400; }
+.field > span.hint:empty { display: none; }
+.field > span.secret-preview { margin-bottom: 0; font-weight: 400; }
 
 /* A field + its buttons on one row: buttons line up with the input, not the label. */
 .actions.field-row { align-items: flex-end; }
@@ -494,6 +473,11 @@ fieldset.choice-set > legend {
   color: var(--muted);
   font-size: 0.84rem;
   font-weight: 560;
+}
+
+.pair-warn.soft {
+  background: var(--info-soft);
+  color: var(--info);
 }
 
 .pair-warn {
@@ -1091,7 +1075,18 @@ tr:last-child > td { border-bottom: 0; }
 }
 
 @media (max-width: 600px) {
+  /* Keep the sticky header to two short rows: brand, then one scrollable nav row. */
+  .brand-sub { display: none; }
+  .topbar { gap: 6px; padding: 8px 12px; }
+  nav {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    width: 100%;
+    scrollbar-width: none;
+  }
+  nav::-webkit-scrollbar { display: none; }
+  nav a, nav .linkish { flex-shrink: 0; padding: 6px 10px; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  /* odd count (5 task stats): the last card spans the row instead of dangling */
+  /* odd count: the last card spans the row instead of dangling */
   .stats > :last-child:nth-child(odd) { grid-column: 1 / -1; }
 }

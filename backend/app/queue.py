@@ -333,6 +333,9 @@ class DownloadQueue:
         if changed:
             await self._publish(task_id)
             logger.info("cancelled task id=%s", task_id[:8])
+            # The worker's own finish path finds the row already cancelled and
+            # skips notifying, so the "任务取消" push has to be sent from here.
+            await self._schedule_notify(task_id, "cancelled")
         if row is not None and row["status"] == "paused":
             # No worker will run this task's finish path, so release tracking here.
             self._release_task(task_id)
@@ -368,11 +371,14 @@ class DownloadQueue:
         return bool(dest_path) and self._dest_key(dest_path) in self._busy_dests
 
     def _release_dest(self, dest_key: str, task_id: str | None) -> None:
+        holder = self._dest_holders.get(dest_key)
+        if task_id is not None and holder is not None and holder != task_id:
+            # Another task re-claimed this dir after us (cancel → immediate
+            # re-create): our late finally must not drop *its* claim.
+            return
         self._busy_dests.discard(dest_key)
         self._detached_dests.discard(dest_key)
-        holder = self._dest_holders.get(dest_key)
-        if holder is not None and (task_id is None or holder == task_id):
-            self._dest_holders.pop(dest_key, None)
+        self._dest_holders.pop(dest_key, None)
 
     async def _ensure_dest_free(self, dest_path: str, task_id: str | None = None) -> None:
         """Gate a (re)queued download on the target dir being actually free.
@@ -403,6 +409,14 @@ class DownloadQueue:
                 await asyncio.sleep(0.1)  # our own worker is winding down
                 continue
             owner = await get_task(holder)
+            if holder in self._live_runs and (
+                owner is None or owner["status"] not in ("queued", "running")
+            ):
+                # Cancelled / deleted rows change status immediately, but their
+                # worker only stops at its next progress tick and may still flush
+                # a buffer into the dir: wait for it rather than share the files.
+                await asyncio.sleep(0.1)
+                continue
             if owner is None or owner["status"] not in ("queued", "running"):
                 self._release_dest(key, None)  # dead owner: stale residue
                 return
@@ -950,6 +964,10 @@ class DownloadQueue:
                         # for resume/retry). False: no thread (or it finished):
                         # release immediately.
                         if still_writing:
+                            # Re-assert the claim too: an earlier attempt of a
+                            # retried download may already have released it.
+                            self._busy_dests.add(key)
+                            self._dest_holders.setdefault(key, tid)
                             self._detached_dests.add(key)
                         else:
                             self._release_dest(key, tid)

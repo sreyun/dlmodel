@@ -2,6 +2,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
@@ -88,6 +89,20 @@ def _warn_if_aria2_secret_weak(secret: str | None) -> None:
         )
 
 
+def _warn_if_token_goes_to_mirror(endpoint: str | None, token: str | None) -> None:
+    """HF_TOKEN is sent as a Bearer header to HF_ENDPOINT, which defaults to a
+    third-party mirror: say so instead of leaking it silently."""
+    if not (token or "").strip():
+        return
+    host = (urlparse(endpoint or "").hostname or "").lower()
+    if host and host != "huggingface.co" and not host.endswith(".huggingface.co"):
+        logger.warning(
+            "已配置 HF_TOKEN，且 HF_ENDPOINT=%s 不是官方 huggingface.co：Token 会随请求发往该镜像。"
+            "不信任该镜像时请改用官方地址，或只在下载 gated 模型时临时配置 Token",
+            endpoint,
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _configure_logging()
@@ -101,6 +116,7 @@ async def lifespan(app: FastAPI):
     _warn_if_model_root_unmounted(model_root)
     _warn_if_model_root_misconfigured(model_root, settings.host_model_root)
     _warn_if_aria2_secret_weak(settings.aria2_rpc_secret)
+    _warn_if_token_goes_to_mirror(settings.hf_endpoint, settings.hf_token)
     db_path = data_dir / "app.db"
     await init_db(str(db_path))
     await apply_sqlite_overrides()

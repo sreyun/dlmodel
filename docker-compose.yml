@@ -1,13 +1,15 @@
 # Production stack (default). Usage:
 #   cp .env.example .env   # set ADMIN_USERNAME / a strong ADMIN_PASSWORD
-#   docker login swr.cn-east-3.myhuaweicloud.com
+#   (docker login swr.cn-east-3.myhuaweicloud.com — only if the image namespace is private)
 #   docker compose up -d
 #
 # Override image: DLMODEL_IMAGE=.../dlmodel:vX.Y.Z in .env (pin for rollback).
 # Local development (build from source, bind localhost):
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 # One-click vLLM deployments from the UI (mounts the Docker socket, opt-in):
-#   echo "COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml" >> .env
+#   add to .env (edit the file; PowerShell's >> writes UTF-16 and breaks it):
+#     COMPOSE_PATH_SEPARATOR=:
+#     COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml
 #
 # Directories — host side (where files really live) vs container side:
 #   HOST_MODEL_ROOT (./data/models) -> MODEL_ROOT (/models)  model weights, shared by
@@ -23,6 +25,9 @@
 #   curl -fsS http://127.0.0.1:8080/api/health
 #   docker compose logs web | grep -i warning   # MODEL_ROOT / secret warnings
 
+# Variables listed below are passed explicitly (shell exports override .env).
+# Everything else the app reads (NOTIFY_*, VERIFY_DOWNLOADS, FORWARDED_ALLOW_IPS,
+# DEPLOY_HOST_MODEL_ROOT, VLLM_MODEL, …) comes from .env through env_file only.
 x-web-env: &web-env
   MODEL_ROOT: ${MODEL_ROOT:-/models}
   # Informational: lets web log / warn where models really land on the host.
@@ -42,7 +47,7 @@ x-web-env: &web-env
   VLLM_BASE_URL: ${VLLM_BASE_URL:-http://vllm:8000}
   # Model deployments (部署 page). vLLM deployments additionally need the Docker
   # socket: see docker-compose.deploy.yml. Ollama deployments work without it.
-  VLLM_IMAGE: ${VLLM_IMAGE:-vllm/vllm-openai:latest}
+  VLLM_IMAGE: ${VLLM_IMAGE:-vllm/vllm-openai:v0.11.2}
   DEPLOY_BIND: ${DEPLOY_BIND:-0.0.0.0}
   DEPLOY_PUBLIC_HOST: ${DEPLOY_PUBLIC_HOST:-}
   OLLAMA_PORT: ${OLLAMA_PORT:-11434}
@@ -64,7 +69,9 @@ x-json-log: &json-log
 services:
   web:
     image: ${DLMODEL_IMAGE:-swr.cn-east-3.myhuaweicloud.com/sreyun/dlmodel:latest}
-    pull_policy: always
+    # Pull only when missing: `up` after editing .env must not silently upgrade the
+    # app (or fail offline). Upgrade on purpose: docker compose pull && docker compose up -d
+    pull_policy: missing
     ports:
       - "${WEB_BIND:-0.0.0.0}:${WEB_PORT:-8080}:8080"
     environment:
@@ -126,18 +133,31 @@ services:
   ollama:
     profiles: ["ollama"]
     image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    # Local-only by default: Ollama has no authentication. Set OLLAMA_BIND=0.0.0.0
+    # only behind a firewall / auth gateway (Docker-published ports bypass ufw).
     ports:
       - "${OLLAMA_BIND:-127.0.0.1}:${OLLAMA_PORT:-11434}:11434"
     volumes:
       - ${HOST_MODEL_ROOT:-./data/models}/ollama:/root/.ollama
     networks: [dlmodel]
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    logging: *json-log
 
   vllm:
     profiles: ["vllm"]
-    # Slow pulls in China: VLLM_IMAGE=swr.cn-east-3.myhuaweicloud.com/sreyun/docker.io/vllm/vllm-openai:<tag>
-    image: ${VLLM_IMAGE:-vllm/vllm-openai:latest}
+    # Single static model via .env (VLLM_MODEL). The 部署 page is the managed way
+    # to serve models (one container + API key each). Pinned to the tested tag;
+    # slow pulls in China: VLLM_IMAGE=swr.cn-east-3.myhuaweicloud.com/sreyun/docker.io/vllm/vllm-openai:v0.11.2
+    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.11.2}
+    entrypoint: ["vllm", "serve"]
     runtime: ${VLLM_RUNTIME:-nvidia}
+    shm_size: "8g"  # tensor-parallel workers exchange data through /dev/shm
     ports:
       - "${VLLM_BIND:-127.0.0.1}:${VLLM_PORT:-8000}:8000"
     environment:
@@ -147,7 +167,6 @@ services:
       - ${HOST_MODEL_ROOT:-./data/models}/hf:${MODEL_ROOT:-/models}/hf
     command:
       [
-        "--model",
         "${VLLM_MODEL:-${MODEL_ROOT:-/models}/hf}",
         "--host",
         "0.0.0.0",
@@ -156,6 +175,19 @@ services:
       ]
     networks: [dlmodel]
     restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 600s  # loading weights can take minutes
+    logging: *json-log
 
 networks:
   dlmodel:

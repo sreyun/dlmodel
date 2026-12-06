@@ -27,6 +27,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -399,6 +400,9 @@ async def download_swr_hf(
 # --- Ollama ---------------------------------------------------------------
 
 
+_blob_locks: dict[str, asyncio.Lock] = {}
+
+
 @dataclass(frozen=True)
 class OllamaSnapshot:
     repo: str  # registry path, e.g. sreyun/registry.ollama.ai/library/qwen3
@@ -457,7 +461,7 @@ async def _ollama_sees(base_url: str, name: str) -> bool | None:
     """True/False when Ollama answered; None when it could not be reached."""
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.post(f"{base_url}/api/show", json={"model": name})
+            resp = await client.post(f"{base_url.rstrip('/')}/api/show", json={"model": name})
     except httpx.HTTPError:
         return None
     if resp.status_code == 404:
@@ -504,47 +508,53 @@ async def download_swr_ollama(
     written: list[Path] = []
     done = 0
     for index, (digest, size) in enumerate(snapshot.blobs, start=1):
-        final = blobs_dir / f"sha256-{digest}"
-        file_progress = _file_progress(on_progress, done, total, 0)
-        if final.is_file() and final.stat().st_size == size:
-            if await _verify_cached(final, digest, file_progress):
-                await on_log(f"({index}/{len(snapshot.blobs)}) 已存在 {digest[:12]}")
-                done += size
-                await on_progress(done, total or None, 0.0)
-                continue
-        part = tmp_dir / f"sha256-{digest}"
-        await on_log(
-            f"({index}/{len(snapshot.blobs)}) 正在下载 {digest[:12]}（{format_bytes(size)}）"
-        )
-        use_aria2 = await _fetch_blob(
-            blob_url(mirror, snapshot.repo, f"sha256:{digest}"),
-            part,
-            mirror=mirror,
-            repo=snapshot.repo,
-            aria2=aria2,
-            use_aria2=use_aria2,
-            connections=connections,
-            on_progress=file_progress,
-            on_log=on_log,
-            retries=retries,
-        )
-        if not part.is_file() or not await _verify_cached(part, digest, file_progress):
-            part.unlink(missing_ok=True)
-            raise RuntimeError(f"Ollama 模型层 {digest[:12]} 校验失败，已删除，请重试")
-        os.replace(part, final)
-        written.append(final)
-        done += size
-        await on_progress(done, total or None, 0.0)
+        # Concurrent pulls that share a layer (or qwen3 vs qwen3:latest) must not
+        # write / rename the same part file at once.
+        async with _blob_locks.setdefault(digest, asyncio.Lock()):
+            final = blobs_dir / f"sha256-{digest}"
+            file_progress = _file_progress(on_progress, done, total, 0)
+            if final.is_file() and final.stat().st_size == size:
+                if await _verify_cached(final, digest, file_progress):
+                    await on_log(f"({index}/{len(snapshot.blobs)}) 已存在 {digest[:12]}")
+                    done += size
+                    await on_progress(done, total or None, 0.0)
+                    continue
+            part = tmp_dir / f"sha256-{digest}"
+            await on_log(
+                f"({index}/{len(snapshot.blobs)}) 正在下载 {digest[:12]}（{format_bytes(size)}）"
+            )
+            use_aria2 = await _fetch_blob(
+                blob_url(mirror, snapshot.repo, f"sha256:{digest}"),
+                part,
+                mirror=mirror,
+                repo=snapshot.repo,
+                aria2=aria2,
+                use_aria2=use_aria2,
+                connections=connections,
+                on_progress=file_progress,
+                on_log=on_log,
+                retries=retries,
+            )
+            if not part.is_file() or not await _verify_cached(part, digest, file_progress):
+                part.unlink(missing_ok=True)
+                raise RuntimeError(f"Ollama 模型层 {digest[:12]} 校验失败，已删除，请重试")
+            os.replace(part, final)
+            written.append(final)
+            done += size
+            await on_progress(done, total or None, 0.0)
 
     # The manifest goes last and atomically: Ollama must never see a model whose
     # layers are still missing.
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_manifest = tmp_dir / f"manifest-{snapshot.tag}.json"
+    tmp_manifest = tmp_dir / f"manifest-{secrets.token_hex(6)}.json"  # unique per pull
     await asyncio.to_thread(tmp_manifest.write_bytes, snapshot.manifest)
     previous = manifest_path.read_bytes() if manifest_path.is_file() else None
     os.replace(tmp_manifest, manifest_path)
 
-    seen = await _ollama_sees(base_url, name)
+    # Ask by the canonical name: "ollama.com/qwen3" is valid input but /api/show
+    # only knows "qwen3:latest", and a false "not found" would roll back the pull.
+    short = snapshot.model.removeprefix("library/")
+    seen = await _ollama_sees(base_url, f"{short}:{snapshot.tag}")
     if seen is False:
         # Ollama is up but reads another store (external OLLAMA_BASE_URL): undo.
         if previous is None:

@@ -36,7 +36,9 @@ class Settings(BaseSettings):
     vllm_base_url: str = "http://vllm:8000"
     vllm_model: str | None = None
     # Deployments (see app/deploy). vLLM ones need the Docker socket mounted.
-    vllm_image: str = "vllm/vllm-openai:latest"
+    # Tested baseline (positional `vllm serve` model + `--middleware`); newer tags
+    # usually work too, but :latest changes CLI flags without notice.
+    vllm_image: str = "vllm/vllm-openai:v0.11.2"
     deploy_bind: str = "0.0.0.0"  # host address deployment ports are published on
     deploy_public_host: str = ""  # host shown in delivery snippets (default: browser host)
     ollama_port: int = 11434  # host port of the bundled Ollama (delivery snippets)

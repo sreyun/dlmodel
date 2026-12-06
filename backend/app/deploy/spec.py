@@ -250,6 +250,7 @@ def build_vllm_container(
     host_model_dir: str,
     bind_ip: str,
     network: str | None,
+    host_auth_dir: str | None = None,
 ) -> dict:
     """Docker ``POST /containers/create`` body for one vLLM deployment.
 
@@ -266,10 +267,19 @@ def build_vllm_container(
         "VLLM_NO_USAGE_STATS=1",
         "DO_NOT_TRACK=1",
     ]
+    cmd = vllm_args(config, deployment["served_name"], model_path)
+    binds = [f"{host_model_dir}:{model_path}:ro"]
     if deployment.get("api_key"):
         env.append(f"VLLM_API_KEY={deployment['api_key']}")
+        if host_auth_dir:
+            # vLLM's key only guards /v1/*: the injected middleware guards the rest.
+            from app.deploy import vllm_auth
+
+            binds.append(f"{host_auth_dir}:{vllm_auth.CONTAINER_DIR}:ro")
+            env.append(f"PYTHONPATH={vllm_auth.CONTAINER_DIR}")
+            cmd += ["--middleware", vllm_auth.MIDDLEWARE]
     host_config: dict = {
-        "Binds": [f"{host_model_dir}:{model_path}:ro"],
+        "Binds": binds,
         "PortBindings": {
             f"{CONTAINER_PORT}/tcp": [{"HostIp": bind_ip, "HostPort": str(deployment["port"])}]
         },
@@ -287,7 +297,7 @@ def build_vllm_container(
     spec: dict = {
         "Image": image,
         "Entrypoint": VLLM_ENTRYPOINT,
-        "Cmd": vllm_args(config, deployment["served_name"], model_path),
+        "Cmd": cmd,
         "Env": env,
         "Labels": {LABEL: deployment["id"], "dlmodel.managed": "true"},
         "ExposedPorts": {f"{CONTAINER_PORT}/tcp": {}},

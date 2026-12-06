@@ -1,3 +1,4 @@
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
@@ -58,8 +59,10 @@ async def create_deployment(
             queue=getattr(request.app.state, "queue", None),
             settings=await effective_settings(),
         )
-    except (ValueError, RuntimeError) as exc:
-        raise _http_error(exc if isinstance(exc, ValueError) else ValueError(str(exc))) from exc
+    except (ValueError, DockerUnavailable, DockerError) as exc:
+        raise _http_error(exc) from exc
+    except (RuntimeError, httpx.HTTPError) as exc:  # e.g. Ollama unreachable
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return public_view(dep, include_key=True)
 
 

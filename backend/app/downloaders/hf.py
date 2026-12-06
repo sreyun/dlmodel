@@ -533,6 +533,9 @@ async def download_hf(
     for filename in files:
         safe_path_under(Path(dest), filename)
 
+    if not files:
+        # Never report an empty directory as a finished download.
+        raise RuntimeError("仓库中没有任何文件（可能是空仓库、版本不存在或无权访问）")
     await on_log(f"共 {len(files)} 个文件：{name}")
     sizes, digests = await _repo_file_metadata(api, name, revision, files)
     # Denominator = every file we expect to land. Repo metadata covers it in the
@@ -583,6 +586,19 @@ async def download_hf(
                 continue
             await on_log(f"({index}/{len(files)}) {filename} 已存在但校验不一致，重新下载")
             file_path.unlink(missing_ok=True)
+        elif (
+            expected is not None
+            and filename not in digests
+            and not _is_weight_file(filename)
+            and file_path.is_file()
+            and not aria2_control_path(file_path).exists()
+        ):
+            # A small non-LFS file (config, tokenizer, code) the metadata sized but
+            # cannot checksum, present with the wrong size: not a resumable prefix —
+            # Range / aria2 "continue" would append the new tail to the old content.
+            # Weight shards and files the metadata did not answer for are left to
+            # resume (an interrupted HTTP download writes them front to back).
+            file_path.unlink(missing_ok=True)
 
         await on_log(f"({index}/{len(files)}) 正在下载 {filename}")
         use_aria2 = await _download_hf_file(
@@ -612,15 +628,21 @@ async def download_hf(
                     "已删除损坏的文件，请重试"
                 )
         actual = sizes.get(filename)
-        if actual is None:
+        learned = actual is None
+        if learned:
             actual = file_path.stat().st_size
             sizes[filename] = actual
             unsized_left = max(0, unsized_left - 1)
         completed_before += actual
         # Re-project with the freshly learned size: it belongs to both sides of the
         # ratio, and it improves the average the remaining unsized files are judged by
-        # (so an early over-estimate is corrected, not frozen in).
-        expected_total = _projected_total(files, sizes)
+        # (so an early over-estimate is corrected, not frozen in). Only when a size
+        # was learned, and throttled on huge unsized repos: each projection sorts the
+        # known sizes, and doing it per file blocked the event loop for seconds.
+        if learned and (
+            unsized_left < 50 or index % 25 == 0 or completed_before > expected_total
+        ):
+            expected_total = _projected_total(files, sizes)
         await on_progress(completed_before, expected_total or None, 0.0)
 
     await on_log(f"HF 下载完成：{name}")
