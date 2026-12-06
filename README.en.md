@@ -165,6 +165,19 @@ Except `GET /api/health` and `POST /api/auth/login`, all endpoints require `Auth
 
 Concurrency hot-resize: `PUT /api/settings` with `download_concurrency` immediately resizes the queue (1–8).
 
+## Model deployment (download → deploy → deliver)
+
+Turn a downloaded model into an **OpenAI-compatible API** from the 部署 (Deploy) page, or with the 部署 button on a library model / completed task, and hand the endpoint to its users.
+
+- **vLLM** (production): one GPU container per deployment, with only that model mounted read-only, a selectable GPU set, an auto-assigned port (from 8001) and a per-deployment API key (`sk-dlm-…`) enforced on `/v1/*`. This needs the Docker socket: add `COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml` to `.env` and run `docker compose up -d`. The host needs the NVIDIA driver and NVIDIA Container Toolkit installed.
+- **Ollama**: keeps a model loaded (`keep_alive=-1`) in the shared Ollama service and reloads it after Ollama restarts. Ollama itself has no API keys.
+- **Delivery tab:** gives the Base URL, model name and API key, plus curl, Python (openai SDK) and env-var snippets, and a one-click handoff text.
+- **Test tab:** sends a live request and reports latency and tokens/s.
+- **Failures:** they come with actionable hints (GPU out of memory, missing NVIDIA toolkit, port in use), and container logs are one click away.
+- **Restarts:** deployment containers use `restart: unless-stopped` and survive dlmodel restarts. Their state is reconciled with Docker every 10 s.
+- **Settings:** `DEPLOY_PUBLIC_HOST` (the host shown in snippets), `DEPLOY_BIND` (publish address) and `VLLM_IMAGE` (default image).
+- **Security:** the Docker socket is root-equivalent. Enable it only with a strong `ADMIN_PASSWORD` on a trusted network. Flags dlmodel owns (`--api-key`, `--port`, `--model`…) are refused in extra args.
+
 ## Deployment & images
 
 - **Production**: `docker compose up -d` — default image `swr.cn-east-3.myhuaweicloud.com/sreyun/dlmodel:latest` (aria2 image is SWR-accelerated as well); `pull_policy: always` refreshes on every `up`; pin `DLMODEL_IMAGE=…:vX.Y.Z` in `.env` for fixed versions or rollback

@@ -7,12 +7,13 @@ const USERNAME_KEY = "dlmodel_username"; // prefill only; never the password
   const gfonts = document.getElementById("gfonts");
   if (gfonts) gfonts.media = "all";
 })();
-const ROUTES = ["download", "tasks", "library", "services", "settings"];
+const ROUTES = ["download", "tasks", "library", "deploy", "services", "settings"];
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const PAGE_TITLE = {
   download: "下载模型",
   tasks: "下载任务",
   library: "模型库",
+  deploy: "模型部署",
   services: "推理服务",
   settings: "设置",
 };
@@ -322,7 +323,7 @@ function markActiveNav(page) {
     if (active) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   });
-  document.title = `${PAGE_TITLE[page] || "控制台"} · 模型下载管理`;
+  document.title = `${PAGE_TITLE[page] || "控制台"} · 模型下载与部署`;
 }
 
 function setBusy(btn, busy, busyText) {
@@ -355,7 +356,7 @@ function showLogin(message, prefillUser) {
   stopPoll();
   routeGen += 1;
   setNavVisible(false);
-  document.title = "登录 · 模型下载管理";
+  document.title = "登录 · 模型下载与部署";
   const root = appRoot();
   if (!root) return;
   setHtml(
@@ -370,7 +371,7 @@ function showLogin(message, prefillUser) {
           <ul>
             <li>只填模型名，自动选择国内镜像 / 魔搭 / HF 镜像</li>
             <li>任务进度、速度、ETA 一眼可见</li>
-            <li>管理端与推理服务可分离部署</li>
+            <li>下载完成一键部署为 OpenAI 兼容 API</li>
           </ul>
         </section>
         <section class="login-form-pane">
@@ -666,6 +667,7 @@ function taskCard(task) {
   const canPause = task.status === "queued" || task.status === "running";
   const canResume = task.status === "paused";
   const canDelete = TERMINAL.has(task.status) || task.status === "paused";
+  const canDeploy = task.status === "completed" && task.target === "vllm";
   const pct = progressPct(task);
   const showSpeed = task.status === "running" || task.status === "queued";
   const eta = showSpeed
@@ -732,6 +734,7 @@ function taskCard(task) {
         ${canResume ? `<button type="button" class="primary" data-act="resume" data-id="${esc(task.id)}" ${pendingActs.has(`resume:${task.id}`) ? "disabled" : ""} title="恢复下载">继续</button>` : ""}
         ${canCancel ? `<button type="button" data-act="cancel" data-id="${esc(task.id)}" ${pendingActs.has(`cancel:${task.id}`) ? "disabled" : ""} title="取消下载">取消</button>` : ""}
         ${canRetry ? `<button type="button" class="primary" data-act="retry" data-id="${esc(task.id)}" ${pendingActs.has(`retry:${task.id}`) ? "disabled" : ""} title="重新加入队列">重试</button>` : ""}
+        ${canDeploy ? `<button type="button" class="primary" data-act="deploy" data-id="${esc(task.id)}" data-name="${esc(task.name)}" title="把该模型部署为 OpenAI 兼容 API">部署</button>` : ""}
         ${canDelete ? `<button type="button" class="danger" data-act="delete" data-id="${esc(task.id)}" data-name="${esc(task.name)}" title="删除任务记录（不删模型文件）">删除</button>` : ""}
       </div>
     </div>
@@ -1000,6 +1003,11 @@ function renderTasks(gen) {
       if (!btn || btn.disabled || !stillOn("tasks", gen)) return;
       const id = btn.getAttribute("data-id");
       const act = btn.getAttribute("data-act");
+      if (act === "deploy") {
+        sessionStorage.setItem(DEPLOY_MODEL_KEY, `hf/${btn.getAttribute("data-name") || ""}`);
+        location.hash = "#/deploy";
+        return;
+      }
       if (act === "cancel") {
         if (!confirm("确认取消该下载任务？进行中的传输将被中断。")) return;
       }
@@ -1079,7 +1087,7 @@ function modelCard(m) {
         <div class="model-path">${esc(m.path)}</div>
       </div>
       <div class="model-actions">
-        <button type="button" class="primary" data-use-vllm="${esc(m.path)}">用于 vLLM</button>
+        <button type="button" class="primary" data-deploy="${esc(m.id)}">部署</button>
         <button type="button" data-copy="${esc(m.path)}">复制路径</button>
         <button class="danger" data-del="${esc(m.id)}" data-name="${esc(m.name)}">删除</button>
       </div>
@@ -1162,10 +1170,10 @@ function renderLibrary(gen) {
   const body = $("lib-body");
   if (body) {
     body.addEventListener("click", async (event) => {
-      const useBtn = event.target.closest("button[data-use-vllm]");
-      if (useBtn && stillOn("library", gen)) {
-        sessionStorage.setItem("dlmodel_vllm_model", useBtn.getAttribute("data-use-vllm") || "");
-        location.hash = "#/services";
+      const deployBtn = event.target.closest("button[data-deploy]");
+      if (deployBtn && stillOn("library", gen)) {
+        sessionStorage.setItem(DEPLOY_MODEL_KEY, deployBtn.getAttribute("data-deploy") || "");
+        location.hash = "#/deploy";
         return;
       }
       const copyBtn = event.target.closest("button[data-copy]");
@@ -1244,7 +1252,7 @@ function renderServices(gen) {
         <div class="service-top">
           <div>
             <h2>vLLM</h2>
-            <p class="lead">高性能推理；生成可复制的启动命令。</p>
+            <p class="lead">手动启动用的命令生成器；推荐到 <a href="#/deploy">部署</a> 页一键部署并交付。</p>
           </div>
           <div id="vllm-health">${healthChip(null, true)}</div>
         </div>
@@ -1800,10 +1808,523 @@ function renderSettings(gen) {
   });
 }
 
+// ---- 模型部署 ---------------------------------------------------------------
+
+const DEPLOY_STATUS = {
+  pending: { label: "等待启动", chip: "status-running", bar: "status-running" },
+  pulling: { label: "拉取镜像", chip: "status-running", bar: "status-running" },
+  starting: { label: "启动中", chip: "status-running", bar: "status-running" },
+  running: { label: "运行中", chip: "ok", bar: "status-completed" },
+  unhealthy: { label: "异常", chip: "status-paused", bar: "status-paused" },
+  stopped: { label: "已停止", chip: "status-cancelled", bar: "status-cancelled" },
+  failed: { label: "失败", chip: "status-failed", bar: "status-failed" },
+};
+const DEPLOY_BUSY = new Set(["pending", "pulling", "starting"]);
+const DEPLOY_MODEL_KEY = "dlmodel_deploy_model";
+let deployCaps = null;
+
+function deployHost() {
+  return (deployCaps && deployCaps.public_host) || location.hostname || "127.0.0.1";
+}
+
+function deployBaseUrl(dep) {
+  return `http://${deployHost()}:${dep.port}/v1`;
+}
+
+function deployModelName(dep) {
+  return dep.engine === "vllm" ? dep.served_name : dep.model;
+}
+
+function deploySnippets(dep, apiKey) {
+  const base = deployBaseUrl(dep);
+  const model = deployModelName(dep);
+  const key = dep.engine === "vllm" ? apiKey || "<API_KEY>" : "ollama";
+  const body = JSON.stringify({ model, messages: [{ role: "user", content: "你好" }] });
+  return {
+    curl: `curl ${base}/chat/completions \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '${body.replace(/'/g, "'\\''")}'`,
+    python: `from openai import OpenAI\n\nclient = OpenAI(base_url="${base}", api_key="${key}")\nresp = client.chat.completions.create(\n    model="${model}",\n    messages=[{"role": "user", "content": "你好"}],\n)\nprint(resp.choices[0].message.content)`,
+    env: `OPENAI_BASE_URL=${base}\nOPENAI_API_KEY=${key}\nOPENAI_MODEL=${model}`,
+  };
+}
+
+function deployHandoffText(dep, apiKey) {
+  const s = deploySnippets(dep, apiKey);
+  return [
+    `【模型服务交付】${dep.name}`,
+    `接口类型：OpenAI 兼容（/v1/chat/completions、/v1/completions、/v1/models）`,
+    `Base URL：${deployBaseUrl(dep)}`,
+    `模型名：${deployModelName(dep)}`,
+    dep.engine === "vllm" ? `API Key：${apiKey}` : "API Key：无需（可填任意值）",
+    "",
+    "curl 示例：",
+    s.curl,
+    "",
+    "Python 示例：",
+    s.python,
+  ].join("\n");
+}
+
+const DEPLOY_ACT_BUSY = { start: "启动中…", stop: "停止中…", restart: "重启中…", delete: "删除中…" };
+
+function deploySummary(dep, pendingAct) {
+  const st = DEPLOY_STATUS[dep.status] || { label: dep.status, chip: "", bar: "" };
+  const busy = DEPLOY_BUSY.has(dep.status);
+  const engine = dep.engine === "vllm" ? "vLLM" : "Ollama";
+  const canStop = busy || dep.status === "running" || dep.status === "unhealthy";
+  const msgClass = dep.status === "failed" ? "task-message error" : "task-message";
+  // While an action is in flight its button stays disabled with its busy label,
+  // even though the 3 s poll repaints the card in the meantime.
+  const actBtn = (act, cls, label) =>
+    `<button type="button" class="${cls}" data-dep-act="${act}" data-id="${esc(dep.id)}"${act === "delete" ? ` data-name="${esc(dep.name)}"` : ""}${pendingAct ? " disabled" : ""}>${esc(pendingAct === act ? DEPLOY_ACT_BUSY[act] : label)}</button>`;
+  return `
+    <div class="task-top">
+      <div class="task-main">
+        <div class="task-title-row">
+          <div class="task-title">${esc(dep.name)}</div>
+          <span class="chip ${esc(st.chip)}">${esc(st.label)}</span>
+        </div>
+        <div class="task-meta">
+          <span class="chip">${esc(engine)}</span>
+          <span class="chip mono" title="调用时使用的模型名">${esc(deployModelName(dep))}</span>
+          ${dep.port ? `<span class="chip mono">:${esc(dep.port)}</span>` : ""}
+        </div>
+      </div>
+      <div class="task-actions">
+        <button type="button" class="${dep.status === "running" ? "primary" : ""}" data-dep-act="detail" data-id="${esc(dep.id)}" aria-expanded="false">交付与测试</button>
+        ${canStop ? actBtn("stop", "", "停止") : actBtn("start", "primary", "启动")}
+        ${dep.status === "running" || dep.status === "unhealthy" ? actBtn("restart", "", "重启") : ""}
+        ${actBtn("delete", "danger", "删除")}
+      </div>
+    </div>
+    ${dep.message ? `<div class="${msgClass}">${esc(dep.message)}</div>` : ""}
+    ${busy ? `<div class="progress-block"><div class="progress-track"><div class="progress-fill indeterminate"></div></div></div>` : ""}`;
+}
+
+function deployDetailHtml(dep) {
+  const isVllm = dep.engine === "vllm";
+  // On screen the key stays masked (the page may be shared or screenshotted);
+  // the copy buttons carry the real one.
+  const s = deploySnippets(dep, dep.api_key);
+  const shown = deploySnippets(dep, dep.api_key_preview || dep.api_key);
+  const keyRow = isVllm
+    ? `<div class="kv-row"><span class="kv-label">API Key</span>
+         <code class="mono kv-value" data-key-view data-key="${esc(dep.api_key)}" data-preview="${esc(dep.api_key_preview)}">${esc(dep.api_key_preview)}</code>
+         <button type="button" data-copy-text="${esc(dep.api_key)}">复制</button>
+         <button type="button" class="ghost" data-reveal-key>显示</button></div>`
+    : `<div class="kv-row"><span class="kv-label">API Key</span><span class="hint">Ollama 不校验密钥（客户端可填任意值）。随附的 Ollama 默认只监听本机（OLLAMA_BIND=127.0.0.1）；对外交付需改为 0.0.0.0，并置于带鉴权的网关之后。</span></div>`;
+  return `
+    <div class="dep-tabs" role="tablist">
+      <button type="button" role="tab" class="filter-chip active" data-tab="deliver">交付信息</button>
+      <button type="button" role="tab" class="filter-chip" data-tab="test">在线测试</button>
+      ${isVllm ? `<button type="button" role="tab" class="filter-chip" data-tab="logs">运行日志</button>` : ""}
+    </div>
+    <div class="dep-pane" data-pane="deliver">
+      <div class="kv-row"><span class="kv-label">Base URL</span><code class="mono kv-value">${esc(deployBaseUrl(dep))}</code><button type="button" data-copy-text="${esc(deployBaseUrl(dep))}">复制</button></div>
+      <div class="kv-row"><span class="kv-label">模型名</span><code class="mono kv-value">${esc(deployModelName(dep))}</code><button type="button" data-copy-text="${esc(deployModelName(dep))}">复制</button></div>
+      ${keyRow}
+      <p class="hint">任何 OpenAI 兼容客户端（OpenAI SDK、LangChain、Dify、Open WebUI 等）填入以上三项即可调用。${deployCaps && deployCaps.public_host ? "" : "地址按当前浏览器访问的主机生成，对外交付时可在 .env 设置 DEPLOY_PUBLIC_HOST。"}</p>
+      <div class="snippet"><div class="snippet-head"><span>curl</span><button type="button" class="ghost" data-copy-text="${esc(s.curl)}">复制</button></div><pre class="cmd-box">${esc(shown.curl)}</pre></div>
+      <div class="snippet"><div class="snippet-head"><span>Python（openai SDK）</span><button type="button" class="ghost" data-copy-text="${esc(s.python)}">复制</button></div><pre class="cmd-box">${esc(shown.python)}</pre></div>
+      <div class="snippet"><div class="snippet-head"><span>环境变量</span><button type="button" class="ghost" data-copy-text="${esc(s.env)}">复制</button></div><pre class="cmd-box">${esc(shown.env)}</pre></div>
+      <div class="actions mt"><button type="button" class="primary" data-copy-text="${esc(deployHandoffText(dep, dep.api_key))}">复制完整交付说明</button></div>
+    </div>
+    <div class="dep-pane" data-pane="test" hidden>
+      <form class="dep-chat">
+        <label class="field"><span>测试问题</span><textarea name="prompt" rows="3" maxlength="8000" required placeholder="例如：用一句话介绍你自己">用一句话介绍你自己</textarea></label>
+        <div class="actions mt field-row">
+          <label class="field" style="width:140px;margin:0;"><span>最大生成长度</span><input name="max_tokens" type="number" min="1" max="8192" value="256"></label>
+          <button type="submit" class="primary">发送</button>
+        </div>
+      </form>
+      <div class="dep-chat-out" aria-live="polite"></div>
+    </div>
+    ${isVllm ? `<div class="dep-pane" data-pane="logs" hidden>
+      <div class="actions"><button type="button" data-logs-refresh>刷新日志</button><span class="hint">最近 300 行</span></div>
+      <pre class="cmd-box dep-logs">点击「刷新日志」查看</pre>
+    </div>` : ""}`;
+}
+
+function deployFormHtml() {
+  const caps = deployCaps || {};
+  const vllmOk = !!caps.docker;
+  return `
+    <div class="panel-title"><div><h2>新建部署</h2><p>选择引擎与模型；其余参数都有合理默认值，可直接部署。</p></div></div>
+    <form id="dep-form" novalidate>
+      <fieldset class="choice-set"><legend>推理引擎</legend>
+        <div class="choice-grid">
+          <label class="choice"><input type="radio" name="engine" value="vllm" ${vllmOk ? "checked" : "disabled"}><strong>vLLM（GPU 容器）</strong><span>${vllmOk ? "独立容器 · 高并发 · 每个部署一个 API Key" : "未启用：需挂载 Docker socket（见下方说明）"}</span></label>
+          <label class="choice"><input type="radio" name="engine" value="ollama" ${vllmOk ? "" : "checked"}><strong>Ollama</strong><span>共用 Ollama 服务 · 常驻显存免冷启动</span></label>
+        </div>
+      </fieldset>
+      <div class="form-grid mt-sm">
+        <label class="field full"><span>模型</span><select id="dep-model" required><option value="">加载中…</option></select></label>
+        <label class="field"><span>部署名称（可选）</span><input id="dep-name" maxlength="64" placeholder="默认同模型名"></label>
+        <label class="field" data-only="vllm"><span>端口</span><input id="dep-port" type="number" min="1024" max="65535" placeholder="自动分配（8001 起）"></label>
+        <label class="field" data-only="vllm"><span>对外模型名（可选）</span><input id="dep-served" maxlength="128" placeholder="默认：组织/模型"></label>
+        <label class="field" data-only="vllm"><span>GPU</span><input id="dep-gpus" value="all" maxlength="64" placeholder="all / 0,1 / count:2"></label>
+      </div>
+      <label class="checkbox-row" data-only="ollama"><input type="checkbox" id="dep-keep" checked> 常驻显存（Ollama 重启后自动重新加载）</label>
+      <details class="adv" data-only="vllm">
+        <summary>高级参数</summary>
+        <div class="form-grid mt-sm">
+          <label class="field"><span>显存占用比例</span><input id="dep-gmu" type="number" min="0.1" max="0.99" step="0.05" value="0.9"></label>
+          <label class="field"><span>最大上下文长度（可选）</span><input id="dep-mml" type="number" min="128" placeholder="默认取模型配置"></label>
+          <label class="field"><span>张量并行数（可选）</span><input id="dep-tp" type="number" min="1" max="16" placeholder="默认等于 GPU 数"></label>
+          <label class="field"><span>精度</span><select id="dep-dtype"><option value="auto">auto（推荐）</option><option>bfloat16</option><option>float16</option><option>half</option><option>float32</option></select></label>
+          <label class="field"><span>量化</span><select id="dep-quant"><option value="">不量化 / 自动识别</option><option>awq</option><option>gptq</option><option>fp8</option><option>bitsandbytes</option><option>gguf</option><option>compressed-tensors</option></select></label>
+          <label class="field"><span>共享内存</span><input id="dep-shm" value="8g" maxlength="8"></label>
+          <label class="field full"><span>vLLM 镜像</span><input id="dep-image" maxlength="256" placeholder="${esc(caps.vllm_image || "vllm/vllm-openai:latest")}"></label>
+          <label class="field full"><span>附加参数（可选）</span><input id="dep-extra" maxlength="2000" placeholder="--enable-prefix-caching --max-num-seqs 64"></label>
+        </div>
+        <label class="checkbox-row"><input type="checkbox" id="dep-trust"> 信任远程代码（--trust-remote-code，仅对可信模型开启）</label>
+      </details>
+      <div class="actions mt"><button type="submit" class="primary" id="dep-submit">开始部署</button><button type="button" id="dep-cancel">取消</button></div>
+    </form>`;
+}
+
+function deployCapsNotice(caps) {
+  if (!caps || caps.docker) {
+    return caps && caps.gpu_runtime === false
+      ? `<div class="flash info">Docker 中未检测到 NVIDIA 运行时；若 vLLM 部署报 GPU 错误，请在宿主机安装 NVIDIA Container Toolkit。</div>`
+      : "";
+  }
+  return `<div class="flash info"><strong>vLLM 部署未启用。</strong>${esc(caps.docker_detail || "")}。在 <code>.env</code> 加一行 <code>COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml</code> 后执行 <code>docker compose up -d</code> 即可启用（会把 Docker socket 挂载给 web，详见 README「模型部署」）。Ollama 部署无需此项。</div>`;
+}
+
+function renderDeploy(gen) {
+  const root = appRoot();
+  if (!root) return;
+  setHtml(
+    root,
+    `
+    ${pageHead(
+      "模型部署",
+      "把已下载的模型一键部署为 OpenAI 兼容 API，生成地址、密钥与调用示例交付给使用方。",
+      `<button type="button" class="primary" id="dep-new">新建部署</button>`,
+    )}
+    <div id="dep-msg" aria-live="polite"></div>
+    <div id="dep-caps"></div>
+    <section id="dep-form-panel" class="panel" hidden></section>
+    <div id="dep-list" class="task-list">
+      <div class="empty"><div class="skeleton" style="width:40%;margin:0 auto 10px;"></div>加载中…</div>
+    </div>`,
+  );
+
+  const list = $("dep-list");
+  const formPanel = $("dep-form-panel");
+  let modelsCache = { vllm: null, ollama: null };
+  let modelsReq = 0;
+  const pendingActs = new Map(); // deployment id -> action in flight (survives repaints)
+  let refreshing = false;
+  let refreshSeq = 0; // only the newest response may paint
+
+  const loadModels = async (engine) => {
+    const select = $("dep-model");
+    if (!select) return;
+    const req = ++modelsReq;
+    select.innerHTML = `<option value="">加载中…</option>`;
+    try {
+      if (!modelsCache[engine]) {
+        modelsCache[engine] =
+          engine === "vllm"
+            ? (await apiJson("/api/models")).map((m) => ({ value: m.id, label: `${m.name}（${fmtBytes(m.size_bytes)}）` }))
+            : (await apiJson("/api/services/ollama/models")).map((m) => ({ value: m.name, label: `${m.name}${m.size ? `（${fmtBytes(m.size)}）` : ""}` }));
+      }
+    } catch (err) {
+      modelsCache[engine] = null;
+      if (!stillOn("deploy", gen) || req !== modelsReq) return;
+      select.innerHTML = `<option value="">加载失败：${esc(networkMessage(err))}</option>`;
+      return;
+    }
+    // A slower answer for the engine the user already switched away from must
+    // not overwrite the list (submitting would then send the wrong engine's id).
+    if (!stillOn("deploy", gen) || req !== modelsReq) return;
+    const items = modelsCache[engine];
+    select.innerHTML = items.length
+      ? items.map((m) => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join("")
+      : `<option value="">${engine === "vllm" ? "模型库为空：先下载一个 vLLM 目标的模型" : "Ollama 中还没有模型：先在下载页拉取"}</option>`;
+    const wanted = sessionStorage.getItem(DEPLOY_MODEL_KEY);
+    if (wanted && engine === "vllm" && items.some((m) => m.value === wanted)) select.value = wanted;
+    sessionStorage.removeItem(DEPLOY_MODEL_KEY);
+  };
+
+  const currentEngine = () => {
+    const picked = document.querySelector('#dep-form input[name="engine"]:checked');
+    return picked ? picked.value : "ollama";
+  };
+
+  const syncEngine = () => {
+    const engine = currentEngine();
+    formPanel.querySelectorAll("[data-only]").forEach((el) => {
+      el.hidden = el.getAttribute("data-only") !== engine;
+    });
+    loadModels(engine);
+  };
+
+  const openForm = () => {
+    setHtml(formPanel, deployFormHtml());
+    formPanel.hidden = false;
+    formPanel.querySelectorAll('input[name="engine"]').forEach((r) => r.addEventListener("change", syncEngine));
+    syncEngine();
+    $("dep-cancel").addEventListener("click", () => {
+      formPanel.hidden = true;
+      setHtml(formPanel, "");
+    });
+    $("dep-form").addEventListener("submit", submitForm);
+    formPanel.scrollIntoView({ block: "nearest" });
+  };
+
+  const num = (id) => {
+    const el = $(id);
+    const v = el && el.value.trim();
+    return v ? Number(v) : null;
+  };
+
+  const submitForm = async (event) => {
+    event.preventDefault();
+    const btn = $("dep-submit");
+    if (!btn || btn.disabled) return;
+    const engine = currentEngine();
+    const model = $("dep-model").value;
+    if (!model) {
+      showFlash("dep-msg", "error", "请先选择要部署的模型");
+      return;
+    }
+    const payload = { engine, model, name: $("dep-name").value.trim() || null };
+    if (engine === "vllm") {
+      Object.assign(payload, {
+        port: num("dep-port"),
+        served_name: $("dep-served").value.trim() || null,
+        gpus: $("dep-gpus").value.trim() || "all",
+        gpu_memory_utilization: num("dep-gmu") ?? 0.9,
+        max_model_len: num("dep-mml"),
+        tensor_parallel_size: num("dep-tp"),
+        dtype: $("dep-dtype").value,
+        quantization: $("dep-quant").value || null,
+        shm_size: $("dep-shm").value.trim() || "8g",
+        image: $("dep-image").value.trim() || null,
+        extra_args: $("dep-extra").value.trim(),
+        trust_remote_code: $("dep-trust").checked,
+      });
+    } else {
+      payload.keep_alive = $("dep-keep").checked;
+    }
+    setBusy(btn, true, "提交中…");
+    await guarded(
+      async () => {
+        const dep = await apiJson("/api/deployments", { method: "POST", body: JSON.stringify(payload) });
+        if (!stillOn("deploy", gen)) return;
+        formPanel.hidden = true;
+        setHtml(formPanel, "");
+        showFlash("dep-msg", "ok", `已提交部署「${dep.name}」，就绪后状态会变为「运行中」`);
+        await refresh(true);
+      },
+      { gen, page: "deploy", flashId: "dep-msg" },
+    );
+    if (document.body.contains(btn)) setBusy(btn, false);
+  };
+
+  const paint = (deps) => {
+    if (!deps.length) {
+      setHtml(
+        list,
+        `<div class="empty"><strong>还没有部署</strong>点击右上角「新建部署」，或在模型库里点模型的「部署」。</div>`,
+      );
+      return;
+    }
+    list.querySelector(".empty")?.remove();
+    const seen = new Set();
+    deps.forEach((dep, index) => {
+      seen.add(dep.id);
+      let card = list.querySelector(`[data-dep="${CSS.escape(dep.id)}"]`);
+      if (!card) {
+        card = document.createElement("article");
+        card.setAttribute("data-dep", dep.id);
+        card.innerHTML = `<div class="dep-summary"></div><div class="dep-detail" hidden></div>`;
+      }
+      const ref = list.children[index];
+      if (ref !== card) list.insertBefore(card, ref || null);
+      const st = DEPLOY_STATUS[dep.status] || { bar: "" };
+      card.className = `task-card dep-card ${st.bar}`;
+      const summary = card.querySelector(".dep-summary");
+      const expanded = !card.querySelector(".dep-detail").hidden;
+      const html = deploySummary(dep, pendingActs.get(dep.id));
+      if (summary.dataset.html !== html) {
+        summary.innerHTML = html;
+        summary.dataset.html = html;
+        const toggle = summary.querySelector('[data-dep-act="detail"]');
+        if (toggle) toggle.setAttribute("aria-expanded", String(expanded));
+      }
+    });
+    list.querySelectorAll("[data-dep]").forEach((card) => {
+      if (!seen.has(card.getAttribute("data-dep"))) card.remove();
+    });
+  };
+
+  const refresh = async (force = false) => {
+    if (refreshing && !force) return; // a slow server must not stack overlapping polls
+    refreshing = true;
+    const seq = ++refreshSeq;
+    try {
+      const deps = await apiJson("/api/deployments");
+      if (!stillOn("deploy", gen) || seq !== refreshSeq) return;
+      paint(deps);
+    } catch (err) {
+      const msg = networkMessage(err);
+      if (msg === "unauthorized") return showLogin("登录已过期，请重新登录。");
+      if (stillOn("deploy", gen)) showFlash("dep-msg", "error", msg);
+    } finally {
+      if (seq === refreshSeq) refreshing = false;
+    }
+  };
+
+  const openDetail = async (card, id, toggle) => {
+    const detail = card.querySelector(".dep-detail");
+    if (!detail.hidden) {
+      detail.hidden = true;
+      if (toggle) toggle.setAttribute("aria-expanded", "false");
+      return;
+    }
+    const dep = await apiJson(`/api/deployments/${encodeURIComponent(id)}`);
+    if (!stillOn("deploy", gen)) return;
+    detail.innerHTML = deployDetailHtml(dep);
+    detail.hidden = false;
+    if (toggle) toggle.setAttribute("aria-expanded", "true");
+  };
+
+  const loadLogs = async (card, id) => {
+    const box = card.querySelector(".dep-logs");
+    if (!box) return;
+    box.textContent = "加载中…";
+    try {
+      const data = await apiJson(`/api/deployments/${encodeURIComponent(id)}/logs?tail=300`);
+      box.textContent = data.logs || "（暂无日志）";
+      box.scrollTop = box.scrollHeight;
+    } catch (err) {
+      box.textContent = `获取日志失败：${networkMessage(err)}`;
+    }
+  };
+
+  const sendChat = async (form, id) => {
+    const out = form.parentElement.querySelector(".dep-chat-out");
+    const btn = form.querySelector('button[type="submit"]');
+    const prompt = form.prompt.value.trim();
+    if (!prompt) return;
+    setBusy(btn, true, "生成中…");
+    out.innerHTML = `<div class="task-message">正在请求模型…</div>`;
+    try {
+      const data = await apiJson(`/api/deployments/${encodeURIComponent(id)}/chat`, {
+        method: "POST",
+        body: JSON.stringify({
+          messages: [{ role: "user", content: prompt }],
+          max_tokens: Number(form.max_tokens.value) || 256,
+        }),
+      });
+      const usage = data.usage || {};
+      const stats = [
+        `耗时 ${(data.latency_ms / 1000).toFixed(2)} 秒`,
+        usage.completion_tokens != null ? `生成 ${usage.completion_tokens} tokens` : "",
+        data.tokens_per_sec ? `${data.tokens_per_sec} tokens/s` : "",
+        data.finish_reason === "length" ? "已达最大长度" : "",
+      ].filter(Boolean);
+      out.innerHTML = `<div class="chat-reply">${esc(data.content || "（空回复）")}</div><p class="hint">${esc(stats.join(" · "))}</p>`;
+    } catch (err) {
+      out.innerHTML = `<div class="task-message error">${esc(networkMessage(err))}</div>`;
+    } finally {
+      if (document.body.contains(btn)) setBusy(btn, false);
+    }
+  };
+
+  $("dep-new").addEventListener("click", () => (formPanel.hidden ? openForm() : formPanel.scrollIntoView({ block: "nearest" })));
+
+  list.addEventListener("submit", (event) => {
+    const form = event.target.closest("form.dep-chat");
+    if (!form) return;
+    event.preventDefault();
+    sendChat(form, form.closest("[data-dep]").getAttribute("data-dep"));
+  });
+
+  list.addEventListener("click", async (event) => {
+    const card = event.target.closest("[data-dep]");
+    if (!card || !stillOn("deploy", gen)) return;
+    const id = card.getAttribute("data-dep");
+    const copyBtn = event.target.closest("button[data-copy-text]");
+    if (copyBtn) {
+      const ok = await copyText(copyBtn.getAttribute("data-copy-text") || "");
+      // Toast (no target): copy happens deep inside a card, far from the page flash.
+      showFlash(null, ok ? "ok" : "error", ok ? "已复制" : "复制失败，请手动选择");
+      return;
+    }
+    if (event.target.closest("button[data-reveal-key]")) {
+      const view = card.querySelector("[data-key-view]");
+      const btn = event.target.closest("button[data-reveal-key]");
+      const reveal = btn.textContent !== "隐藏";
+      view.textContent = view.getAttribute(reveal ? "data-key" : "data-preview");
+      btn.textContent = reveal ? "隐藏" : "显示";
+      return;
+    }
+    const tab = event.target.closest("button[data-tab]");
+    if (tab) {
+      const name = tab.getAttribute("data-tab");
+      card.querySelectorAll("button[data-tab]").forEach((b) => b.classList.toggle("active", b === tab));
+      card.querySelectorAll(".dep-pane").forEach((p) => (p.hidden = p.getAttribute("data-pane") !== name));
+      if (name === "logs") loadLogs(card, id);
+      return;
+    }
+    if (event.target.closest("button[data-logs-refresh]")) {
+      loadLogs(card, id);
+      return;
+    }
+    const btn = event.target.closest("button[data-dep-act]");
+    if (!btn || btn.disabled) return;
+    const act = btn.getAttribute("data-dep-act");
+    if (act === "detail") {
+      await guarded(() => openDetail(card, id, btn), { gen, page: "deploy", flashId: "dep-msg" });
+      return;
+    }
+    if (act === "delete") {
+      const name = btn.getAttribute("data-name") || id;
+      if (!confirm(`确认删除部署「${name}」？\n将停止服务并删除容器，调用方会立即无法访问；模型文件不受影响。`)) return;
+    }
+    if (act === "stop" && !confirm("确认停止该部署？调用方将无法访问，之后可再次启动。")) return;
+    pendingActs.set(id, act);
+    setBusy(btn, true, DEPLOY_ACT_BUSY[act]);
+    await guarded(
+      async () => {
+        await apiJson(`/api/deployments/${encodeURIComponent(id)}${act === "delete" ? "" : `/${act}`}`, {
+          method: act === "delete" ? "DELETE" : "POST",
+        });
+        if (!stillOn("deploy", gen)) return;
+        showFlash("dep-msg", "ok", { start: "已开始启动", stop: "已停止", restart: "正在重启", delete: "部署已删除" }[act]);
+      },
+      { gen, page: "deploy", flashId: "dep-msg" },
+    );
+    pendingActs.delete(id);
+    if (document.body.contains(btn)) setBusy(btn, false);
+    // Forced: the action's result must show even if a slow poll is mid-flight
+    // (that older response is then discarded by the sequence check).
+    if (stillOn("deploy", gen)) await refresh(true);
+  });
+
+  (async () => {
+    try {
+      deployCaps = await apiJson("/api/deployments/capabilities");
+    } catch {
+      deployCaps = null;
+    }
+    if (!stillOn("deploy", gen)) return;
+    setHtml($("dep-caps"), deployCapsNotice(deployCaps));
+    await refresh();
+    if (sessionStorage.getItem(DEPLOY_MODEL_KEY)) openForm();
+    if (stillOn("deploy", gen)) pollTimer = setInterval(() => refresh(), 3000);
+  })();
+}
+
 const VIEWS = {
   download: renderDownload,
   tasks: renderTasks,
   library: renderLibrary,
+  deploy: renderDeploy,
   services: renderServices,
   settings: renderSettings,
 };

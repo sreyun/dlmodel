@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://ollama:11434"
     vllm_base_url: str = "http://vllm:8000"
     vllm_model: str | None = None
+    # Deployments (see app/deploy). vLLM ones need the Docker socket mounted.
+    vllm_image: str = "vllm/vllm-openai:latest"
+    deploy_bind: str = "0.0.0.0"  # host address deployment ports are published on
+    deploy_public_host: str = ""  # host shown in delivery snippets (default: browser host)
+    ollama_port: int = 11434  # host port of the bundled Ollama (delivery snippets)
+    deploy_ready_timeout: int = 1800  # seconds a vLLM model may take to become healthy
     notify_dingtalk_webhook: str | None = None
     notify_feishu_webhook: str | None = None
     notify_wecom_webhook: str | None = None

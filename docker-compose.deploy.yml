@@ -1,0 +1,19 @@
+# Opt-in: let dlmodel deploy vLLM models as their own GPU containers.
+#
+# Enable by adding ONE line to .env, then `docker compose up -d`:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml
+# (Windows hosts use ";" instead of ":" as the separator.)
+#
+# SECURITY: the Docker socket is root-equivalent on this host. Whoever can log
+# in to dlmodel (or steal its session) can then start containers. Only enable it
+# with a strong ADMIN_PASSWORD, keep WEB_BIND on a trusted network, and do not
+# expose port 8080 to the internet. Ollama deployments do NOT need this file.
+#
+# Prerequisites for GPU deployments: NVIDIA driver + NVIDIA Container Toolkit on
+# the host (`docker run --rm --gpus all nvidia/cuda:12.4.0-base-ubuntu22.04 nvidia-smi`
+# must work). The first deployment pulls VLLM_IMAGE (~10 GB); pre-pull it with
+# `docker pull <image>` to make that instant.
+services:
+  web:
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

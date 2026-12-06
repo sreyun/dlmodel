@@ -149,6 +149,15 @@ FastAPI ルート ── /api/downloads* /api/settings /api/models /api/services
 
 キュー同時数のホット調整：`PUT /api/settings` の `download_concurrency` 変更でキューが `resize`（1–8）即時反映されます。
 
+## モデルのデプロイ（ダウンロード → デプロイ → 提供）
+
+「部署」ページで、ダウンロード済みモデルをワンクリックで **OpenAI 互換 API** として公開できます。
+
+- **vLLM**：デプロイごとに専用 GPU コンテナを作成します。そのモデルのみを読み取り専用でマウントし、ポートは自動割り当て、API キーはデプロイごとに個別です。Docker ソケットが必要なため、`.env` に `COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml` を追加してください。
+- **Ollama**：共有の Ollama でモデルを常駐させ、Ollama の再起動後に自動で再ロードします。
+- **提供情報**：Base URL・モデル名・API キーに加え、curl / Python のサンプルを表示します。オンラインテスト、ログ表示、失敗原因のヒントも備えています。
+- **セキュリティ**：Docker ソケットは root 相当の権限です。強い `ADMIN_PASSWORD` を設定し、信頼できるネットワークでのみ有効にしてください。
+
 ## デプロイとイメージ
 
 - **本番**：`docker compose up -d` —— 既定イメージ `swr.cn-east-3.myhuaweicloud.com/sreyun/dlmodel:latest`（aria2 イメージも SWR 加速）。`pull_policy: always` により毎回 `up` 時に取得。バージョン固定 / ロールバックは `.env` に `DLMODEL_IMAGE=…:vX.Y.Z`

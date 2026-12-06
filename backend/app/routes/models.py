@@ -5,10 +5,19 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from app.auth import require_admin
 from app.config import get_settings
 from app.db import list_tasks_by_status
+from app.deploy import store as deployment_store
+from app.deploy.spec import model_dir_parts
 from app.library import delete_model, scan_hf_library
 from app.paths import disk_error_to_message, hf_model_dir
 
 router = APIRouter()
+
+
+def _same_model(deployed: str, name: str) -> bool:
+    try:
+        return model_dir_parts(deployed) == model_dir_parts(name)
+    except ValueError:
+        return False
 
 
 @router.get("/api/models")
@@ -46,6 +55,14 @@ async def remove_model(
                 status_code=409,
                 detail="后台仍有下载线程在写入该目录，请稍后再删除",
             )
+        # A deployment mounts this directory: deleting it would pull the weights
+        # out from under a serving (or restartable) container.
+        for dep in await deployment_store.list_all():
+            if dep["engine"] == "vllm" and _same_model(dep["model"], name):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"该模型已部署为「{dep['name']}」，请先在部署页删除该部署",
+                )
     try:
         await asyncio.to_thread(delete_model, settings.model_root, model_id)
     except ValueError as exc:

@@ -6,6 +6,8 @@
 # Override image: DLMODEL_IMAGE=.../dlmodel:vX.Y.Z in .env (pin for rollback).
 # Local development (build from source, bind localhost):
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+# One-click vLLM deployments from the UI (mounts the Docker socket, opt-in):
+#   echo "COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml" >> .env
 #
 # Directories — host side (where files really live) vs container side:
 #   HOST_MODEL_ROOT (./data/models) -> MODEL_ROOT (/models)  model weights, shared by
@@ -38,6 +40,13 @@ x-web-env: &web-env
   DOWNLOAD_RETRIES: ${DOWNLOAD_RETRIES:-3}
   OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
   VLLM_BASE_URL: ${VLLM_BASE_URL:-http://vllm:8000}
+  # Model deployments (部署 page). vLLM deployments additionally need the Docker
+  # socket: see docker-compose.deploy.yml. Ollama deployments work without it.
+  VLLM_IMAGE: ${VLLM_IMAGE:-vllm/vllm-openai:latest}
+  DEPLOY_BIND: ${DEPLOY_BIND:-0.0.0.0}
+  DEPLOY_PUBLIC_HOST: ${DEPLOY_PUBLIC_HOST:-}
+  OLLAMA_PORT: ${OLLAMA_PORT:-11434}
+  DEPLOY_READY_TIMEOUT: ${DEPLOY_READY_TIMEOUT:-1800}
   # Web UI login. ADMIN_TOKEN is optional (scripts / API Bearer token; also the
   # login password when ADMIN_PASSWORD is unset, for older deployments).
   ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}

@@ -9,8 +9,10 @@ from fastapi.staticfiles import StaticFiles
 from app.auth import assert_admin_auth_safe, ensure_session_key
 from app.config import get_settings
 from app.db import init_db
+from app.deploy.manager import DeploymentManager
 from app.queue import DownloadQueue
 from app.routes.auth import router as auth_router
+from app.routes.deployments import router as deployments_router
 from app.routes.downloads import router as downloads_router
 from app.routes.models import router as models_router
 from app.routes.services import router as services_router
@@ -106,6 +108,9 @@ async def lifespan(app: FastAPI):
     queue = DownloadQueue(concurrency=settings.download_concurrency)
     app.state.queue = queue
     await queue.start()
+    deployments = DeploymentManager()
+    app.state.deployments = deployments
+    await deployments.start()
     logger.info(
         "dlmodel ready data_dir=%s model_root=%s db=%s",
         data_dir,
@@ -115,6 +120,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        # Deployment containers keep serving (restart: unless-stopped); only the
+        # monitor / launch coroutines of this process stop here.
+        await deployments.stop()
         await queue.stop()
         logger.info("dlmodel shutdown complete")
 
@@ -138,6 +146,7 @@ def create_app() -> FastAPI:
     app.include_router(downloads_router)
     app.include_router(models_router)
     app.include_router(services_router)
+    app.include_router(deployments_router)
     app.mount("/", StaticFiles(directory=_FRONTEND_DIR, html=True), name="static")
     return app
 

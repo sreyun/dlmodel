@@ -21,6 +21,7 @@
 - 📊 **下载队列** — 多任务并发（1–8）、单文件多连接、进度 / 速率 / ETA（总大小由各源元数据自动测算，测不出时明确标注「总大小未知」而不是给一个假百分比）、失败重试、瞬时 TLS / 网络错误指数退避重试
 - 🛡️ **优雅重启** — 停机时 `queued` / `running` 任务统一停放落库，下次启动自动重新排队并续传，升级 / 重启不丢任务
 - 🔑 **用户名密码登录** — 登录后签发有时效的会话令牌（默认 7 天，改密码即全部失效）；常量时间比较 + 启动门禁（弱口令 / 示例占位值直接拒绝启动）+ 认证失败限速（429）；可选的静态 `ADMIN_TOKEN` 供脚本 / API 调用
+- 🚀 **一键部署与交付** — 已下载模型一键部署为 OpenAI 兼容 API：vLLM 独立 GPU 容器（独立 API Key、自动端口、健康监测、失败原因直给）或 Ollama 常驻显存；自动生成 Base URL / 密钥 / curl / Python 交付说明，页面内在线测试
 - 🤖 **推理服务集成** — Compose profile 一键拉起 Ollama / vLLM；UI 内基于已下载模型路径生成 vLLM 启动命令（模型路径 + 端口，shell 安全引用），支持模型库扫描与 Ollama 本地模型列表 / 拉取
 - 📱 **消息推送** — 钉钉 / 飞书 / 企业微信群机器人，按事件（开始 / 完成 / 失败 / 取消）开关，出站地址白名单校验，Token 脱敏回显
 - 🗃️ **零外部依赖持久化** — 任务与设置存 SQLite（WAL），`docker compose up -d` 即完整部署，无数据库 / 消息队列 / Node 构建链
@@ -67,7 +68,7 @@ docker compose logs web | grep -iE "warning|error" # 不应出现 MODEL_ROOT / A
 浏览器 SPA (frontend/, 免构建原生 JS, 短轮询)
    │  Bearer Token
    ▼
-FastAPI 路由层 ── /api/downloads* /api/settings /api/models /api/services/* /api/health
+FastAPI 路由层 ── /api/downloads* /api/deployments* /api/settings /api/models /api/services/* /api/health
    │
    ├─ DownloadQueue：asyncio worker 池（并发 1–8）、状态机
    │     queued → running → completed | failed | cancelled
@@ -77,7 +78,8 @@ FastAPI 路由层 ── /api/downloads* /api/settings /api/models /api/services
    ├─ 下载器：source auto → ModelScope ⇁ HF 镜像；每个源 aria2 → HTTP Range → SDK 回退
    ├─ 控制面：cancel / pause 协作式停止（on_progress / on_log 信号点），重试 / 回退不会吞掉
    ├─ aria2 容器（JSON-RPC，16 连接/文件，.aria2 控制文件续传）
-   └─ SQLite (WAL)：tasks + settings；停机停放 queued/running，启动时统一重新排队续传
+   ├─ DeploymentManager：Docker Engine API 管理 vLLM 部署容器 / Ollama 常驻加载，10 秒对账
+   └─ SQLite (WAL)：tasks + deployments + settings；停机停放 queued/running，启动时统一重新排队续传
 卷：./data/models（权重，与 vLLM/Ollama 共享）· ./data/app（DB）· ./data/aria2
 ```
 
@@ -99,6 +101,11 @@ FastAPI 路由层 ── /api/downloads* /api/settings /api/models /api/services
 | `HF_ENDPOINT` | `https://hf-mirror.com` | HF 镜像地址 |
 | `HF_TOKEN` | 空 | 拉取 gated 模型（镜像端点须支持透传） |
 | `SWR_MIRROR` | `swr.cn-east-3.myhuaweicloud.com/sreyun` | 国内模型镜像（`<域名>/<命名空间>`）；`auto` 源与 Ollama 优先从这里下载已同步的模型，设为 `off` 关闭 |
+| `VLLM_IMAGE` | `vllm/vllm-openai:latest` | vLLM 部署（及 `--profile vllm`）使用的镜像 |
+| `DEPLOY_BIND` | `0.0.0.0` | 部署端口在宿主机上的监听地址 |
+| `DEPLOY_PUBLIC_HOST` | 空 | 交付说明里的主机名 / IP（默认取浏览器地址） |
+| `DEPLOY_READY_TIMEOUT` | `1800` | vLLM 模型加载超时（秒），超时判定部署失败并释放 GPU |
+| `DEPLOY_HOST_MODEL_ROOT` | 自动 | 宿主机模型目录绝对路径（仅当自动识别失败时设置） |
 | `MODELSCOPE_API_TOKEN` | 空 | 魔搭访问 Token |
 | `ARIA2_RPC_URL` | `http://aria2:6800/jsonrpc` | aria2 控制面地址 |
 | `ARIA2_RPC_SECRET` | `dlmodel` | 须与 aria2 服务一致，生产必改 |
@@ -161,12 +168,48 @@ curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/downloads
 | `GET /api/models` · `DELETE /api/models/{id}` | 模型库扫描（路径 / 占用大小）与删除（**会删除磁盘上的模型目录**，任务记录删除则不动文件） |
 | `GET /api/services/ollama/health` · `…/models` · `POST …/pull` | Ollama 健康、本地模型列表、拉取（tag 可覆盖；拉取返回 202 和任务 `id`，进度走下载任务接口） |
 | `GET /api/services/vllm/health` · `…/launch-command` | vLLM 健康、启动命令生成 |
+| `GET /api/deployments/capabilities` | 部署环境检查（Docker 是否可用、GPU 运行时、默认镜像、对外主机） |
+| `GET` / `POST /api/deployments` | 部署列表（密钥脱敏）/ 新建部署（请求体 `{engine: vllm\|ollama, model, name?, port?, gpus?, served_name?, gpu_memory_utilization?, max_model_len?, dtype?, quantization?, tensor_parallel_size?, extra_args?, image?, trust_remote_code?, keep_alive?}`，返回 202 与完整 API Key） |
+| `GET /api/deployments/{id}` | 部署详情（含完整 API Key） |
+| `POST /api/deployments/{id}/start` · `…/stop` · `…/restart` · `DELETE /api/deployments/{id}` | 启动（按当前配置重建容器）/ 停止 / 重启 / 删除 |
+| `GET /api/deployments/{id}/logs?tail=200` · `POST …/chat` | 容器日志 / 在线测试（`{messages, max_tokens?, temperature?}`，返回回复、耗时、tokens/s） |
 | `POST /api/auth/login` | 用户名密码登录，返回 `{token, expires_at, username}`（失败 401，频繁失败 429） |
 | `POST /api/auth/logout` | 退出登录：轮换会话密钥，所有已签发的会话令牌立即失效 |
 | `POST /api/auth/verify` | 校验 Token |
 | `GET /api/health` | 存活探针（免鉴权，供容器 healthcheck） |
 
 队列并发热调：`PUT /api/settings` 改 `download_concurrency` 后由队列 `resize`（1–8）即时生效。
+
+## 模型部署（下载 → 部署 → 交付）
+
+下载完成后，在「部署」页（或模型库 / 已完成任务上的「部署」按钮）把模型一键发布为 **OpenAI 兼容 API**，并直接拿到交付给调用方的信息。
+
+| 引擎 | 适用 | 运行方式 | 鉴权 |
+|------|------|----------|------|
+| **vLLM**（推荐生产） | 已下载的 HF 模型（模型库里的 `hf/组织/仓库`） | 每个部署一个独立 GPU 容器：只读挂载该模型目录、按需指定 GPU、自动分配端口（8001 起） | 每个部署自动生成独立 API Key（`sk-dlm-…`），vLLM 对 `/v1/*` 强制校验 |
+| **Ollama** | Ollama 中已有的模型 | 共用 Ollama 服务，模型常驻显存（`keep_alive=-1`），Ollama 重启后自动重新加载 | 无（Ollama 不校验密钥，对外请置于网关之后） |
+
+**启用 vLLM 部署**（一次性，Ollama 部署无需）：
+
+```bash
+# 宿主机需已装 NVIDIA 驱动 + NVIDIA Container Toolkit：
+docker run --rm --gpus all nvidia/cuda:12.4.0-base-ubuntu22.04 nvidia-smi   # 能看到显卡即可
+echo "COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml" >> .env     # Windows 主机用 ; 分隔
+docker compose up -d
+docker pull vllm/vllm-openai:latest   # 可选：预拉镜像（约 10 GB），首次部署即可秒起
+```
+
+`docker-compose.deploy.yml` 只做一件事：把 Docker socket 挂给 web，让 dlmodel 能创建 / 停止部署容器。dlmodel 会读取自身容器的挂载自动换算宿主机模型路径、并把部署容器接入同一网络，无需手填绝对路径。
+
+**部署流程**：新建部署 → 选引擎与模型（GPU、端口、上下文长度、显存比例、量化、附加参数均有默认值，可不填）→ 状态依次为「等待启动 → 拉取镜像 → 启动中 → 运行中」。失败时任务卡片直接给出原因与处理建议（如显存不足、未装 NVIDIA Toolkit、端口占用、需要信任远程代码），「运行日志」可看容器输出。
+
+**交付**：「交付与测试」→「交付信息」给出 Base URL、模型名、API Key 以及 curl / Python（openai SDK）/ 环境变量示例，「复制完整交付说明」可一键发给调用方；任何 OpenAI 兼容客户端（OpenAI SDK、LangChain、Dify、Open WebUI…）填这三项即可调用。「在线测试」直接在页面里发一条请求，显示回复、耗时与 tokens/s。
+
+- 容器在模型就绪前不自动重启：启动崩溃会立即判定失败、释放 GPU 并给出原因（而不是在「启动中」里无限重启）；就绪后切换为 `restart: unless-stopped`，dlmodel 自身重启 / 升级不影响在线服务，升级时正在启动的部署会在重启后自动续上。状态每 10 秒与 Docker 对账（容器被手动停止 / 删除、健康检查连续失败都会如实显示），对账不会覆盖你刚做的停止 / 重启操作。
+- 对外地址默认取浏览器访问的主机名；对外交付请在 `.env` 设置 `DEPLOY_PUBLIC_HOST`（如内网 IP / 域名），只想本机访问可设 `DEPLOY_BIND=127.0.0.1`。
+- 新部署默认使用 `VLLM_IMAGE`（国内可改为 `swr.cn-east-3.myhuaweicloud.com/sreyun/docker.io/vllm/vllm-openai:<标签>`），单个部署也可在高级参数里指定镜像。
+- 已被部署的模型在模型库中无法删除（先删部署）；删除部署只删容器，不动模型文件。
+- **安全**：Docker socket 等同宿主机 root 权限，启用后请务必使用强 `ADMIN_PASSWORD`、仅在可信网络开放 8080；附加参数中 `--api-key` / `--port` / `--model` 等由系统接管的参数会被拒绝，「信任远程代码」默认关闭。
 
 ## 部署与镜像
 
