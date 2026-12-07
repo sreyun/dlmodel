@@ -2,6 +2,8 @@
 
 * ``ROLE=sync`` (scheme B node): jobs run locally through :mod:`app.sync.engine`
   and push into the destination registry (``SYNC_REGISTRY`` or ``SWR_MIRROR``).
+  With an upstream configured it works as a cascade (a DMZ gateway in front of
+  an intranet Harbor): destination → upstream mirror → upstream sync → origin.
 * ``ROLE=edge``: jobs are requests handed to the configured backend (scheme A:
   GitHub Actions, scheme B: a sync node) and observed until the artifact is
   really present in the mirror registry (the source of truth).
@@ -131,6 +133,43 @@ def destination_spec() -> tuple[str, str] | None:
     return _split(settings.sync_registry or settings.swr_mirror)
 
 
+def _mirror(spec: str):
+    from app.downloaders.swr import parse_mirror
+
+    return parse_mirror(spec)
+
+
+def upstream_spec():
+    """The cascade's upstream mirror, or None (unset, or the destination itself)."""
+    settings = get_settings()
+    upstream = _mirror(settings.sync_upstream_mirror)
+    dest = destination_spec()
+    if upstream is None or (dest and (upstream.registry, upstream.namespace) == dest):
+        return None
+    return upstream
+
+
+def _registry_for(mirror, username, password, ca_file: str = "", setting: str = "") -> Registry:
+    import httpx
+
+    from app.downloaders.swr import tls_verify
+
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=15.0, read=300.0, write=300.0, pool=30.0),
+        follow_redirects=False,
+        verify=tls_verify(ca_file, setting),
+    )
+    registry = Registry(
+        mirror.registry,
+        username=username,
+        password=password,
+        insecure=mirror.insecure,
+        client=client,
+    )
+    registry._owns_client = True
+    return registry
+
+
 def mirror_spec() -> tuple[str, str] | None:
     return _split(get_settings().swr_mirror)
 
@@ -209,6 +248,24 @@ class SyncService:
         if self.role == "sync":
             dest = destination_spec()
             user, _ = destination_credentials(dest[0]) if dest else (None, None)
+            try:
+                upstream = upstream_spec()
+            except ValueError:
+                upstream = None
+            try:
+                upstream_backend = build_backend(settings)
+                upstream_backend_name = upstream_backend.name if upstream_backend else ""
+            except BackendError as exc:
+                upstream_backend_name = f"配置错误：{exc}"
+            cascade = ["目标仓库"]
+            if upstream:
+                cascade.append(f"上游镜像 {upstream.registry}/{upstream.namespace}")
+            if upstream and upstream_backend_name in ("github", "node"):
+                cascade.append(
+                    "上游同步（方案 A）" if upstream_backend_name == "github" else "上游同步节点"
+                )
+            if settings.sync_origin:
+                cascade.append("源站")
             info.update(
                 destination="/".join(dest) if dest else "",
                 ready=bool(dest and user),
@@ -216,6 +273,10 @@ class SyncService:
                 if dest and user
                 else "未配置目标仓库凭据（SYNC_REGISTRY_USERNAME/PASSWORD 或 SYNC_SWR_AK/SK）",
                 make_public=bool(settings.sync_swr_make_public),
+                upstream=f"{upstream.registry}/{upstream.namespace}" if upstream else "",
+                upstream_backend=upstream_backend_name,
+                origin=bool(settings.sync_origin),
+                cascade=cascade,
             )
             return info
         try:
@@ -395,12 +456,12 @@ class SyncService:
                 await update(job_id, **fields)
 
             try:
-                spec = destination_spec()
-                if spec is None:
+                dest = _mirror(settings.sync_registry or settings.swr_mirror)
+                if dest is None:
                     raise RuntimeError(
                         "未配置目标仓库：设置 SYNC_REGISTRY（或 SWR_MIRROR）为 <域名>/<命名空间>"
                     )
-                host, namespace = spec
+                host, namespace = dest.registry, dest.namespace
                 user, password = destination_credentials(host)
                 target = refs.target(job["kind"], job["ref"])
                 limits = engine.Limits(
@@ -408,14 +469,17 @@ class SyncService:
                     file_max_bytes=_gb(settings.sync_file_max_gb),
                     image_max_bytes=_gb(settings.sync_image_max_gb),
                 )
-                async with Registry(host, username=user, password=password) as registry:
-                    result = await engine.run(
+                registry = _registry_for(
+                    dest, user, password, settings.sync_registry_ca_file, "SYNC_REGISTRY_CA_FILE"
+                )
+                async with registry:
+                    result = await self._cascade(
+                        job_id,
                         target,
                         engine.Destination(registry, namespace),
                         progress,
                         cancelled,
-                        limits=limits,
-                        hf_token=settings.sync_hf_token,
+                        limits,
                     )
                 message = result.detail
                 if settings.sync_swr_make_public and settings.sync_swr_ak and settings.sync_swr_sk:
@@ -434,6 +498,129 @@ class SyncService:
             except Exception as exc:
                 logger.warning("sync job %s failed: %s", job_id[:8], exc)
                 await update(job_id, status="failed", message=str(exc)[:500])
+
+    async def _cascade(
+        self,
+        job_id: str,
+        target: refs.Target,
+        dst: engine.Destination,
+        progress,
+        cancelled: asyncio.Event,
+        limits: engine.Limits,
+    ) -> engine.SyncResult:
+        """Fill the destination from the cheapest place that has the artifact.
+
+        Without an upstream this is the classic overseas node (origin only).
+        With one (a DMZ gateway): upstream mirror → destination already has it →
+        ask the upstream's sync backend and copy once it lands → origin.
+        """
+        settings = get_settings()
+        upstream = upstream_spec()
+        # Probe the destination first, so an unreachable Harbor is named as such
+        # instead of surfacing later as an upstream / origin failure.
+        try:
+            present = await dst.registry.manifest_digest(
+                dst.repo(target.repo), target.tag, push=True
+            )
+        except Exception as exc:
+            from app.diagnostics import explain
+
+            raise RuntimeError(f"目标仓库 {dst.registry.host} 无法访问：{explain(exc)}") from exc
+        try:
+            backend = build_backend(settings) if upstream else None
+        except BackendError as exc:
+            backend, backend_error = None, str(exc)
+        else:
+            backend_error = ""
+        if upstream is None:
+            if not settings.sync_origin:
+                raise RuntimeError("SYNC_ORIGIN=0 且未配置 SYNC_UPSTREAM_MIRROR：没有可用的来源")
+            return await engine.run(
+                target, dst, progress, cancelled, limits=limits, hf_token=settings.sync_hf_token
+            )
+
+        notes: list[str] = []
+        up_name = f"{upstream.registry}/{upstream.namespace}"
+        up_registry = _registry_for(
+            upstream, settings.sync_upstream_username, settings.sync_upstream_password
+        )
+        async with up_registry:
+            up = engine.Destination(up_registry, upstream.namespace)
+
+            async def from_upstream() -> engine.SyncResult | None:
+                await update(job_id, message=f"检查上游镜像 {up_name}")
+                return await engine.copy_from(target, up, dst, progress, cancelled, limits=limits)
+
+            try:
+                result = await from_upstream()
+                if result is not None:
+                    return result
+                notes.append(f"上游镜像 {up_name} 暂无")
+            except engine.SyncCancelled:
+                raise
+            except Exception as exc:
+                notes.append(f"上游镜像 {up_name} 不可用（{exc}）")
+
+            if present:
+                full = f"{dst.registry.host}/{dst.repo(target.path)}"
+                return engine.SyncResult(full, 0, True, "目标仓库已有，无需同步")
+
+            if backend is not None:
+                try:
+                    result = await self._via_upstream_sync(
+                        job_id, target, backend, up, from_upstream, cancelled
+                    )
+                    if result is not None:
+                        return result
+                    notes.append("上游同步完成但上游镜像仍找不到该内容")
+                except engine.SyncCancelled:
+                    raise
+                except Exception as exc:
+                    notes.append(f"上游同步失败（{exc}）")
+            elif backend_error:
+                notes.append(backend_error)
+
+        if not settings.sync_origin:
+            raise RuntimeError("；".join(notes) + "；未启用源站直连（SYNC_ORIGIN=0）")
+        await update(job_id, message="；".join(notes) + "，改为从源站同步")
+        try:
+            return await engine.run(
+                target, dst, progress, cancelled, limits=limits, hf_token=settings.sync_hf_token
+            )
+        except engine.SyncCancelled:
+            raise
+        except Exception as exc:
+            raise RuntimeError("；".join([*notes, f"源站同步失败：{exc}"])) from exc
+
+    async def _via_upstream_sync(
+        self, job_id, target, backend, up: engine.Destination, from_upstream, cancelled
+    ) -> engine.SyncResult | None:
+        """Ask the upstream (scheme A / B) to sync, wait until its mirror has it, copy."""
+        submitted = await backend.submit(target)
+        await update(
+            job_id,
+            remote_id=submitted.remote_id,
+            remote_url=submitted.url,
+            message="上游镜像没有，已请求上游同步",
+        )
+        deadline = time.monotonic() + float(get_settings().sync_wait_hours) * 3600
+        while True:
+            if cancelled.is_set():
+                raise engine.SyncCancelled()
+            if await up.registry.manifest_digest(up.repo(target.repo), target.tag):
+                return await from_upstream()
+            status = await backend.status(submitted.remote_id, target)
+            if status.state == "failed":
+                raise RuntimeError(status.message or "上游同步失败")
+            if status.state == "succeeded":
+                # The registry is the source of truth: one last look, then give up.
+                if await up.registry.manifest_digest(up.repo(target.repo), target.tag):
+                    return await from_upstream()
+                return None
+            await update(job_id, message=f"等待上游同步：{status.message or '进行中'}")
+            if time.monotonic() > deadline:
+                raise RuntimeError("等待上游同步超时（可调大 SYNC_WAIT_HOURS）")
+            await asyncio.sleep(_RELAY_POLL_SEC)
 
     async def _monitor_loop(self) -> None:
         while True:

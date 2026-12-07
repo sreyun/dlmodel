@@ -320,7 +320,7 @@ def test_edge_file_from_mirror_is_verified_and_saved(monkeypatch, tmp_path):
                 / "github.com"
                 / "jqlang"
                 / "jq"
-                / "jq-1.8.2__jq-linux-amd64"
+                / "jq-1.8.2"
                 / "jq-linux-amd64"
             )
             assert saved.read_bytes() == payload
@@ -344,9 +344,7 @@ def test_edge_file_falls_back_to_github_when_not_synced(monkeypatch, tmp_path):
             )
             assert task["status"] == "completed", task["message"]
             saved = tmp_path / "models" / "files" / "github.com" / "derailed" / "k9s"
-            assert (
-                saved / "v0.32.5__k9s_Linux_amd64.tar.gz" / "k9s_Linux_amd64.tar.gz"
-            ).read_bytes() == (b"tarball")
+            assert (saved / "v0.32.5" / "k9s_Linux_amd64.tar.gz").read_bytes() == (b"tarball")
 
 
 def test_new_download_types_are_validated(monkeypatch, tmp_path):

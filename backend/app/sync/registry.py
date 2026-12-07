@@ -141,7 +141,14 @@ class Registry:
             await resp.aclose()
             if not challenge:
                 return resp
-            await self._authenticate(challenge, scope)
+            try:
+                await self._authenticate(challenge, scope)
+            except RegistryError as exc:
+                # Anonymous pull refused (SWR answers 401 for repositories that do not
+                # exist): "not there", reported by the caller as a missing manifest.
+                if self._creds is None and scope.endswith(":pull") and exc.status in (401, 403):
+                    return resp
+                raise
         raise AssertionError("unreachable")
 
     # ---- reads ----------------------------------------------------------------

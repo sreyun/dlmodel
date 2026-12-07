@@ -16,7 +16,7 @@
 
 ## Features
 
-- 🏢 **Intranet-ready** — HTTP proxy on the settings page; private mirror registries such as a customer Harbor (credentials, self-signed CA, plain HTTP); one-click connectivity check with the domains to allow
+- 🏢 **Intranet-ready** — HTTP proxy on the settings page; private mirror registries such as a customer Harbor (credentials, self-signed CA, plain HTTP); DMZ cascade gateway; offline bundles (OCI layout, SHA-256 verified) for air-gapped sites; one-click connectivity check with the domains to allow
 - 🌏 **Cross-region sync for every type** — HF models, Ollama models, container images and GitHub Release files from one download page; when every domestic source fails, fetched via an overseas sync side (scheme A: GitHub Actions; scheme B: your own sync node), byte-compatible with docker-registry-mirrors
 - 🚀 **One-click deployment & delivery** — deploy a downloaded model as an OpenAI-compatible API: a vLLM GPU container per model (own API key on every route, auto port, health monitoring, actionable failure hints) or a resident Ollama model; delivery tab with Base URL / key / curl / Python snippets and an in-page chat test
 - 🔄 **Automatic multi-source fallback** — the `auto` source uses the **domestic SWR mirror** first for models synced there (China CDN, per-file SHA-256), then ModelScope, then the HF mirror; within each source it degrades step by step: **aria2 multi-connection → single-stream HTTP resume → native SDK**, connecting to hf-mirror.com / ModelScope directly with no proxy required
@@ -134,6 +134,9 @@ All configuration is provided via `.env` in the repository root (defaults in par
 | `SWR_MIRROR_USERNAME` / `SWR_MIRROR_PASSWORD` | empty | Pull credentials of a private mirror (e.g. a Harbor robot account); empty = anonymous (public SWR) |
 | `SWR_MIRROR_CA_FILE` | empty | Self-signed CA of a private mirror (path inside the container, e.g. `/data/harbor-ca.crt`); an `http://` prefix on `SWR_MIRROR` selects plain HTTP |
 | `HTTPS_PROXY` / `NO_PROXY` | empty | Outbound proxy (the settings page can set it too and wins); also passed to the Ollama container |
+| `SYNC_UPSTREAM_MIRROR` / `SYNC_UPSTREAM_USERNAME` / `SYNC_UPSTREAM_PASSWORD` | empty | Upstream mirror of a sync node (DMZ cascade gateway: copy from here first, then ask the upstream to sync, then the origins) |
+| `SYNC_ORIGIN` | `1` | Whether a sync node may pull from the origins; `0` for a DMZ without internet |
+| `SYNC_REGISTRY_CA_FILE` | empty | Self-signed CA of the sync destination (intranet Harbor); an `http://` prefix on `SYNC_REGISTRY` selects plain HTTP |
 | `ROLE` | `edge` | `edge`: domestic node (download / deploy / deliver); `sync`: overseas sync node |
 | `SYNC_BACKEND` / `SYNC_AUTO` / `SYNC_WAIT_HOURS` | `off` / `1` / `6` | Edge sync backend (`github` = scheme A, `node` = scheme B), auto-request, max wait |
 | `SYNC_GITHUB_REPO` / `SYNC_GITHUB_TOKEN` / `SYNC_GITHUB_MODE` | `sreyun/docker-registry-mirrors` / empty / `issue` | Scheme A settings |
@@ -178,6 +181,10 @@ Except `GET /api/health` and `POST /api/auth/login`, all endpoints require `Auth
 | `GET /api/downloads/{id}/events` | SSE progress stream (Bearer header only, see [FAQ](#faq--troubleshooting) #4) |
 | `GET` / `PUT /api/settings` | Read / write settings (tokens & webhooks masked on read; PUT only applies non-`None` fields) |
 | `POST /api/settings/notify-test` | Send a test notification |
+| `GET /api/bundles` | Bundle files and export / import jobs |
+| `POST /api/bundles/export` / `POST /api/bundles/import` | Export (`items`, `name`, `sync_missing`) / import (`file`, `to`: `registry` / `local`) |
+| `GET /api/bundles/files/{name}` · `POST …/{name}/link` · `DELETE …/{name}` | Inspect · 10-minute download link · delete |
+| `POST /api/bundles/upload?name=` | Upload a bundle (tar body; copy large ones into the bundle directory instead) |
 | `POST /api/settings/network-check` | Connectivity check (optional `proxy_url` tries an unsaved proxy); results, advice and the domains to allow |
 | `GET /api/models` · `DELETE /api/models/{id}` | Library scan (path / size) and delete (**removes the model directory on disk**; deleting task records never touches files) |
 | `GET /api/services/ollama/health` · `…/models` · `POST …/pull` | Ollama health, local model list, pull (tag override; pull returns 202 with a task `id`, progress via the download task API) |
@@ -240,8 +247,8 @@ Customer networks often cannot reach GitHub or Hugging Face, or the internet at 
 |---|---|
 | Domestic internet works, overseas origins do not | The default domestic mirror works; fill gaps with a scheme B sync node or a proxy |
 | Internet only through an HTTP proxy | Set it under **设置 (Settings) → 网络与代理 (Network & proxy)**; it applies on save. Origins then work without a sync node |
-| Only the intranet / DMZ is reachable | Point `SWR_MIRROR` at the customer's Harbor (SWR enterprise, registry:2) and sync content into it from the DMZ |
-| Fully air-gapped | Offline import (planned) |
+| Only the intranet / DMZ is reachable | Point `SWR_MIRROR` at the customer's Harbor (SWR enterprise, registry:2) and let a **cascade gateway** in the DMZ fill it (below) |
+| Fully air-gapped | **Offline bundles**: export outside, carry in, import (below) |
 
 **Proxy** (Settings → Network & proxy):
 - HTTP proxies only, optionally with `user:password@`.
@@ -256,6 +263,25 @@ Customer networks often cannot reach GitHub or Hugging Face, or the internet at 
 - Self-signed CA: `SWR_MIRROR_CA_FILE`. Put the file in `HOST_DATA_DIR` and use `/data/xxx.crt`. Mirror downloads then use the built-in HTTP downloader, because the aria2 container cannot see the CA.
 - Docker pulls carry the credentials per pull; they are never stored in the daemon. An HTTP registry needs `insecure-registries`; a self-signed one needs `/etc/docker/certs.d/<registry>/ca.crt`.
 - Artifacts follow the docker-registry-mirrors layout, so a scheme B node or any OCI copy tool (skopeo, regctl, Harbor replication) can fill the intranet registry.
+
+**DMZ cascade gateway** (when the intranet only reaches a DMZ):
+- Run a sync node in the DMZ (`docker-compose.sync.yml`, `ROLE=sync`) that writes into the intranet Harbor: `SYNC_REGISTRY=http://harbor.corp:8080/mirror` plus push credentials, and `SYNC_REGISTRY_CA_FILE` for a self-signed CA.
+- Set `SYNC_UPSTREAM_MIRROR=swr.cn-east-3.myhuaweicloud.com/sreyun`. The gateway then tries, in order:
+  1. The upstream mirror has it: copy it into Harbor. Works for every kind, keeps digests, and also tags HF snapshots with their commit.
+  2. Harbor already has it: done.
+  3. `SYNC_BACKEND` is set on the gateway (scheme A or an overseas node): ask the upstream to sync, wait until the artifact appears upstream, then copy.
+  4. The origins, directly (through a proxy or the DMZ's own uplink). Set `SYNC_ORIGIN=0` when the DMZ has no internet.
+- Intranet dlmodel instances set `SWR_MIRROR=<Harbor>` (with pull credentials), `SYNC_BACKEND=node`, `SYNC_NODE_URL=<gateway>` and `SYNC_NODE_TOKEN=<gateway's SYNC_API_TOKEN>`. Missing content is then filled through the gateway, and the intranet only ever talks to the DMZ.
+- The gateway's Sync page shows the cascade order.
+
+**Offline bundles** (fully air-gapped sites; the 离线包 page):
+- **Export**: on any dlmodel that reaches a mirror registry (a domestic edge, a DMZ gateway or an overseas node), pick the content to carry, mixing all four kinds, and get one `.tar`. Optionally, content the mirror lacks is synced first and exported once it lands.
+- **Format**: standard OCI image layout (`oci-layout`, `index.json`, `blobs/sha256/…`) plus a `dlmodel-bundle.json` manifest, so oras, skopeo and crane can read it too.
+- **Carry**: files live in `{HOST_MODEL_ROOT}/bundles/` and can be downloaded from the page. Copy large ones to the same directory on the isolated side with a disk or data diode; small ones can also be uploaded from the page.
+- **Import**: every file's SHA-256 is checked while it is read, and an entry that fails is not written. Choose where it goes:
+  - **The mirror registry** (the intranet Harbor that `SWR_MIRROR` points at; the account needs push rights): every intranet dlmodel then downloads as usual, and HF snapshots are also tagged with their commit.
+  - **This machine**: HF models go to `hf/<org>/<model>`, Release files to `files/…`, Ollama models to the Ollama store, and container images are `docker load`ed for the host's platform under their original name.
+- One export or import runs at a time (they are disk-heavy). A restart interrupts a running job; start it again.
 
 **Connectivity check** (Settings → Network & proxy → 检测网络连通性):
 - Probes the mirror (including credentials), the sync backend, ModelScope, hf-mirror, Hugging Face, the Ollama library and GitHub, plus local aria2, Ollama and Docker.

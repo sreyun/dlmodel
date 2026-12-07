@@ -136,11 +136,16 @@ def mirror_credentials() -> tuple[str, str] | None:
 
 def mirror_verify() -> ssl.SSLContext | bool:
     """TLS verification for the mirror: system roots plus ``SWR_MIRROR_CA_FILE``."""
-    ca_file = (get_settings().swr_mirror_ca_file or "").strip()
+    return tls_verify(get_settings().swr_mirror_ca_file, "SWR_MIRROR_CA_FILE")
+
+
+def tls_verify(ca_file: str | None, setting: str) -> ssl.SSLContext | bool:
+    """System roots, plus ``ca_file`` when one is configured."""
+    ca_file = (ca_file or "").strip()
     if not ca_file:
         return True
     if not os.path.isfile(ca_file):
-        raise RuntimeError(f"SWR_MIRROR_CA_FILE 指向的证书文件不存在：{ca_file}")
+        raise RuntimeError(f"{setting} 指向的证书文件不存在：{ca_file}")
     context = ssl.create_default_context()
     context.load_verify_locations(cafile=ca_file)
     return context

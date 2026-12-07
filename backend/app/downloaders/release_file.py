@@ -23,11 +23,14 @@ from app.sync import refs
 
 def local_path(model_root: str, raw_url: str) -> Path:
     """Where a release file is stored: MODEL_ROOT/files/github.com/<o>/<r>/<tag>/<file>."""
-    url, repo, tag, filename = refs.file(raw_url)
+    url, repo, _registry_tag, filename = refs.file(raw_url)
+    # The release tag from the URL (the registry tag is "<tag>__<file>", sanitized).
+    release_tag = unquote(refs._FILE_URL_RE.match(url)[3])
     name = unquote(filename)
-    if not name or "/" in name or "\\" in name or name.startswith("."):
-        raise ValueError(f"文件名不安全：{filename}")
-    return safe_path_under(Path(model_root), *repo.split("/"), tag, name)
+    for part, label in ((release_tag, "标签"), (name, "文件名")):
+        if not part or "/" in part or "\\" in part or part.startswith("."):
+            raise ValueError(f"{label}不安全：{part}")
+    return safe_path_under(Path(model_root), *repo.split("/"), release_tag, name)
 
 
 async def mirror_artifact(target: refs.Target) -> tuple[str, int] | None:

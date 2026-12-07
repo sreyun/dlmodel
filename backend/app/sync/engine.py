@@ -14,6 +14,10 @@ reads it unchanged:
 
 Runs where the origins are reachable (outside mainland China) and holds the
 only push credentials; edges stay anonymous / read-only.
+
+:func:`copy_from` copies an already-synced artifact of any kind from one mirror
+registry into another (public SWR → a customer's intranet Harbor): the
+building block of a DMZ cascade gateway.
 """
 
 from __future__ import annotations
@@ -105,54 +109,129 @@ async def sync_image(
     limits = limits or Limits()
     repo_ref, tag = refs.split_ref(target.ref)
     src, src_repo = _source(repo_ref, source_creds)
-    dst_repo = dst.repo(target.repo)
     full = f"{dst.registry.host}/{dst.repo(target.path)}"
     try:
         top = await src.get_manifest(src_repo, tag)
         if top is None:
             raise RuntimeError(f"源站不存在 {target.ref}（检查名称与标签；私有镜像需要源站凭据）")
-        current = await dst.registry.manifest_digest(dst_repo, tag, push=True)
-        if current == top.digest:
-            return SyncResult(full, 0, True, "目标已是最新（摘要一致），无需同步")
-
-        children: list[Manifest] = []
-        if top.is_index:
-            for entry in json.loads(top.body).get("manifests") or []:
-                child = await src.get_manifest(src_repo, entry["digest"])
-                if child is None:
-                    raise RuntimeError(f"多架构清单缺少子清单 {entry['digest'][:19]}")
-                children.append(child)
-        else:
-            children.append(top)
-
-        blobs: dict[str, int] = {}
-        for child in children:
-            doc = json.loads(child.body)
-            for entry in [doc.get("config") or {}, *(doc.get("layers") or [])]:
-                if entry.get("digest"):
-                    blobs[entry["digest"]] = int(entry.get("size") or 0)
-        total = sum(blobs.values())
-        if total > limits.image_max_bytes:
-            raise RuntimeError(f"镜像共 {_human(total)}，超过上限 {_human(limits.image_max_bytes)}")
-        meter = _Meter(progress, cancelled, total)
-        await meter.tick(0, f"共 {len(children)} 个架构清单、{len(blobs)} 个层，{_human(total)}")
-        copied = 0
-        for digest, size in blobs.items():
-            if await dst.registry.blob_exists(dst_repo, digest, push=True):
-                await meter.tick(size)
-                continue
-            await dst.registry.push_blob(
-                dst_repo, digest, size, meter.wrap(src.iter_blob(src_repo, digest))
-            )
-            copied += size
-        for child in children if top.is_index else []:
-            await dst.registry.put_manifest(dst_repo, child.digest, child.body, child.media_type)
-        await dst.registry.put_manifest(dst_repo, tag, top.body, top.media_type)
-        return SyncResult(
-            full, copied, False, f"同步完成：{len(children)} 个架构，新传 {_human(copied)}"
+        copied, arches, skipped = await _copy(
+            src,
+            src_repo,
+            top,
+            dst.registry,
+            dst.repo(target.repo),
+            tag,
+            progress,
+            cancelled,
+            limits.image_max_bytes,
         )
+        if skipped:
+            return SyncResult(full, 0, True, "目标已是最新（摘要一致），无需同步")
+        return SyncResult(full, copied, False, f"同步完成：{arches} 个架构，新传 {_human(copied)}")
     finally:
         await src.aclose()
+
+
+async def _copy(
+    src: Registry,
+    src_repo: str,
+    top: Manifest,
+    dst: Registry,
+    dst_repo: str,
+    tag: str,
+    progress: Progress,
+    cancelled: asyncio.Event,
+    max_bytes: int,
+) -> tuple[int, int, bool]:
+    """Copy ``top`` (and an index's children) with its blobs; (bytes copied, manifests, skipped)."""
+    current = await dst.manifest_digest(dst_repo, tag, push=True)
+    if current == top.digest:
+        return 0, 1, True
+    children: list[Manifest] = []
+    if top.is_index:
+        for entry in json.loads(top.body).get("manifests") or []:
+            child = await src.get_manifest(src_repo, entry["digest"])
+            if child is None:
+                raise RuntimeError(f"多架构清单缺少子清单 {entry['digest'][:19]}")
+            children.append(child)
+    else:
+        children.append(top)
+
+    blobs: dict[str, int] = {}
+    for child in children:
+        doc = json.loads(child.body)
+        for entry in [doc.get("config") or {}, *(doc.get("layers") or [])]:
+            if entry.get("digest"):
+                blobs[entry["digest"]] = int(entry.get("size") or 0)
+    total = sum(blobs.values())
+    if total > max_bytes:
+        raise RuntimeError(f"共 {_human(total)}，超过上限 {_human(max_bytes)}")
+    meter = _Meter(progress, cancelled, total)
+    await meter.tick(0, f"共 {len(children)} 个清单、{len(blobs)} 个层，{_human(total)}")
+    copied = 0
+    for digest, size in blobs.items():
+        if await dst.blob_exists(dst_repo, digest, push=True):
+            await meter.tick(size)
+            continue
+        await dst.push_blob(dst_repo, digest, size, meter.wrap(src.iter_blob(src_repo, digest)))
+        copied += size
+    for child in children if top.is_index else []:
+        await dst.put_manifest(dst_repo, child.digest, child.body, child.media_type)
+    await dst.put_manifest(dst_repo, tag, top.body, top.media_type)
+    return copied, len(children), False
+
+
+async def copy_from(
+    target: refs.Target,
+    upstream: Destination,
+    dst: Destination,
+    progress: Progress,
+    cancelled: asyncio.Event,
+    *,
+    limits: Limits | None = None,
+) -> SyncResult | None:
+    """Copy an artifact another mirror already holds; None when it does not have it.
+
+    Works for every kind because the mirror layout is the same everywhere
+    (``<namespace>/<path>``). A Hugging Face snapshot is also tagged with its
+    commit, as the mirror workflows do, and a Release file is only reused when it
+    was synced from the same URL.
+    """
+    limits = limits or Limits()
+    src_repo = upstream.repo(target.repo)
+    top = await upstream.registry.get_manifest(src_repo, target.tag)
+    if top is None:
+        return None
+    doc = json.loads(top.body)
+    annotations = doc.get("annotations") or {}
+    if target.kind == "file" and annotations.get("org.opencontainers.image.source") != target.ref:
+        return None  # same tag, different URL: not this file
+    cap = {
+        "hf": limits.hf_max_bytes,
+        "file": limits.file_max_bytes,
+    }.get(target.kind, limits.image_max_bytes)
+    full = f"{dst.registry.host}/{dst.repo(target.path)}"
+    dst_repo = dst.repo(target.repo)
+    copied, count, skipped = await _copy(
+        upstream.registry,
+        src_repo,
+        top,
+        dst.registry,
+        dst_repo,
+        target.tag,
+        progress,
+        cancelled,
+        cap,
+    )
+    commit = annotations.get("org.opencontainers.image.revision")
+    if target.kind == "hf" and isinstance(commit, str) and commit and commit != target.tag:
+        await dst.registry.put_manifest(dst_repo, commit, top.body, top.media_type)
+    origin = f"{upstream.registry.host}/{upstream.namespace}"
+    if skipped:
+        return SyncResult(full, 0, True, f"目标已与上游镜像 {origin} 一致，无需复制")
+    return SyncResult(
+        full, copied, False, f"已从上游镜像 {origin} 复制：{count} 个清单，新传 {_human(copied)}"
+    )
 
 
 # ---- HuggingFace ------------------------------------------------------------------

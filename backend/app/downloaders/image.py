@@ -51,7 +51,7 @@ async def docker_client_or_hint() -> DockerClient:
         return client
     except DockerUnavailable as exc:
         raise RuntimeError(
-            "下载容器镜像需要 Docker 管理权限：按 README「模型部署」启用 docker-compose.deploy.yml"
+            "处理容器镜像需要 Docker 管理权限：按 README「模型部署」启用 docker-compose.deploy.yml"
             f"（{exc}）"
         ) from exc
 

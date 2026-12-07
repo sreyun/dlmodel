@@ -10,6 +10,11 @@
 # Edges then set: SYNC_BACKEND=node, SYNC_NODE_URL=https://<this host>, SYNC_NODE_TOKEN=<SYNC_API_TOKEN>.
 # Put it behind HTTPS (reverse proxy) before exposing it; the API token travels in a header.
 #
+# DMZ cascade gateway: the same node in a customer's DMZ, writing into the intranet
+# Harbor (SYNC_REGISTRY) and filling it from SYNC_UPSTREAM_MIRROR (e.g. the public SWR),
+# then the upstream's sync (SYNC_BACKEND here), then the origins. Intranet edges set
+# SWR_MIRROR=<the Harbor> and SYNC_NODE_URL=<this gateway>. See README「内网部署」.
+#
 # Disk: HF files without a published sha256 and Release files are spooled to the
 # container's temp dir one at a time, so free space ≥ the largest single file.
 

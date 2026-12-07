@@ -13,6 +13,7 @@ from app.db import init_db
 from app.deploy.manager import DeploymentManager
 from app.queue import DownloadQueue
 from app.routes.auth import router as auth_router
+from app.routes.bundles import router as bundles_router
 from app.routes.deployments import router as deployments_router
 from app.routes.downloads import router as downloads_router
 from app.routes.models import router as models_router
@@ -148,6 +149,12 @@ async def lifespan(app: FastAPI):
     app.state.sync = sync
     queue.sync = sync  # downloads can fetch "via overseas" through it
     await sync.start()
+    from app.offline.service import BundleService
+
+    bundles = BundleService()
+    bundles.sync = sync
+    app.state.bundles = bundles
+    await bundles.start()
     logger.info(
         "dlmodel ready data_dir=%s model_root=%s db=%s",
         data_dir,
@@ -159,6 +166,7 @@ async def lifespan(app: FastAPI):
     finally:
         # Deployment containers keep serving (restart: unless-stopped); only the
         # monitor / launch coroutines of this process stop here.
+        await bundles.stop()
         await sync.stop()
         await deployments.stop()
         await queue.stop()
@@ -186,6 +194,7 @@ def create_app() -> FastAPI:
     app.include_router(services_router)
     app.include_router(deployments_router)
     app.include_router(sync_router)
+    app.include_router(bundles_router)
     app.mount("/", StaticFiles(directory=_FRONTEND_DIR, html=True), name="static")
     return app
 

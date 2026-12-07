@@ -7,7 +7,7 @@ const USERNAME_KEY = "dlmodel_username"; // prefill only; never the password
   const gfonts = document.getElementById("gfonts");
   if (gfonts) gfonts.media = "all";
 })();
-const ROUTES = ["download", "tasks", "library", "deploy", "sync", "services", "settings"];
+const ROUTES = ["download", "tasks", "library", "deploy", "sync", "bundles", "services", "settings"];
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const PAGE_TITLE = {
   download: "下载模型",
@@ -15,6 +15,7 @@ const PAGE_TITLE = {
   library: "模型库",
   deploy: "模型部署",
   sync: "跨区域同步",
+  bundles: "离线包",
   services: "引擎状态",
   settings: "设置",
 };
@@ -348,7 +349,7 @@ function destHint(name, source, target) {
       .match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\/download\/([^/]+)\/([^/?#]+)/);
     if (!model) return "输入 GitHub Release 附件地址后可预览保存路径";
     return m
-      ? `files/github.com/${m[1].toLowerCase()}/${m[2].toLowerCase()}/…/${decodeURIComponent(m[4])}`
+      ? `files/github.com/${m[1].toLowerCase()}/${m[2].toLowerCase()}/${decodeURIComponent(m[3])}/${decodeURIComponent(m[4])}`
       : "需要 GitHub Release 附件地址（…/releases/download/<标签>/<文件名>）";
   }
   if (!model) return "输入模型名称后可预览保存路径";
@@ -2754,7 +2755,13 @@ const SYNC_BACKEND_LABEL = {
 function syncCapsHtml(caps) {
   if (!caps) return "";
   if (caps.role === "sync") {
-    return `<div class="flash ${caps.ready ? "ok" : "info"}"><strong>本机是海外同步节点。</strong>从源站拉取后推送到 <code>${esc(caps.destination || "（未配置）")}</code>${caps.make_public ? "，并设为公开" : ""}。${caps.ready ? "" : ` ${esc(caps.detail)}`}</div>`;
+    const tail = caps.ready ? "" : ` ${esc(caps.detail)}`;
+    if (caps.upstream) {
+      // Cascade / DMZ gateway: show the order sources are tried in.
+      const chain = (caps.cascade || []).map((step) => `<code>${esc(step)}</code>`).join(" → ");
+      return `<div class="flash ${caps.ready ? "ok" : "info"}"><strong>本机是级联同步网关。</strong>内容写入 <code>${esc(caps.destination || "（未配置）")}</code>，依次尝试：${chain}。${tail}</div>`;
+    }
+    return `<div class="flash ${caps.ready ? "ok" : "info"}"><strong>本机是海外同步节点。</strong>从源站拉取后推送到 <code>${esc(caps.destination || "（未配置）")}</code>${caps.make_public ? "，并设为公开" : ""}。${tail}</div>`;
   }
   if (!caps.ready) {
     return `<div class="flash info"><strong>同步后端未启用：</strong>${esc(caps.detail)}。在 <code>.env</code> 设置 <code>SYNC_BACKEND=github</code>（方案 A，复用 GitHub Actions）或 <code>SYNC_BACKEND=node</code>（方案 B，自建海外同步节点），详见 README「跨区域同步」。</div>`;
@@ -2771,7 +2778,9 @@ function syncCard(job) {
   const done = Number(job.progress_bytes) || 0;
   const pct = total ? Math.min(100, Math.floor((done * 100) / total)) : null;
   const link = job.remote_url
-    ? `<a href="${esc(job.remote_url)}" target="_blank" rel="noopener noreferrer">${job.backend === "github" ? "在 GitHub 查看" : "在同步节点查看"}</a>`
+    ? `<a href="${esc(job.remote_url)}" target="_blank" rel="noopener noreferrer">${
+        job.backend === "github" ? "在 GitHub 查看" : job.backend === "local" ? "查看上游同步" : "在同步节点查看"
+      }</a>`
     : "";
   return `<article class="task-card ${st.bar}" data-sync="${esc(job.id)}">
     <div class="task-top">
@@ -2918,12 +2927,309 @@ function renderSync(gen) {
   })();
 }
 
+// ---- 离线包 ----------------------------------------------------------------
+
+const BUNDLE_TO = { registry: "镜像仓库", local: "本机" };
+
+function bundleJobCard(job) {
+  const st = SYNC_STATUS[job.status] || { label: job.status, chip: "", bar: "" };
+  const label =
+    job.status === "running"
+      ? job.direction === "export"
+        ? "导出中"
+        : "导入中"
+      : job.status === "succeeded"
+        ? "已完成"
+        : st.label;
+  const active = job.status === "queued" || job.status === "running";
+  const total = Number(job.total_bytes) || 0;
+  const done = Number(job.progress_bytes) || 0;
+  const pct = total ? Math.min(100, Math.floor((done * 100) / total)) : null;
+  const rows = (job.detail || [])
+    .map(
+      (d) => `<li class="${d.ok ? "" : "error"}">${d.ok ? "✓" : "✗"} ${esc(SYNC_KINDS[d.kind]?.label || d.kind)} · ${esc(d.ref)}${
+        d.to ? ` → ${esc(BUNDLE_TO[d.to] || d.to)}` : ""
+      }${d.message ? `<span class="hint">：${esc(d.message)}</span>` : ""}</li>`,
+    )
+    .join("");
+  return `<article class="task-card ${st.bar}">
+    <div class="task-top">
+      <div class="task-main">
+        <div class="task-title-row">
+          <div class="task-title">${esc(job.file)}</div>
+          <span class="chip ${esc(st.chip)}">${esc(label)}</span>
+        </div>
+        <div class="task-meta"><span class="chip">${job.direction === "export" ? "导出" : "导入"}</span><span class="hint">${esc(fmtTime(job.created_at))}</span></div>
+      </div>
+      <div class="task-actions">
+        ${active ? `<button type="button" data-bjob="cancel" data-id="${esc(job.id)}">取消</button>` : `<button type="button" class="danger" data-bjob="delete" data-id="${esc(job.id)}">删除记录</button>`}
+      </div>
+    </div>
+    ${
+      active
+        ? `<div class="progress-block"><div class="progress-row"><span>${pct != null ? `${pct}% · ${esc(fmtBytes(done))} / ${esc(fmtBytes(total))}` : "准备中…"}</span></div><div class="progress-track"><div class="progress-fill ${pct == null ? "indeterminate" : ""}" style="${pct != null ? `width:${Math.max(pct, 1)}%` : ""}"></div></div></div>`
+        : ""
+    }
+    ${job.message ? `<div class="task-message ${job.status === "failed" ? "error" : ""}">${esc(job.message)}</div>` : ""}
+    ${rows ? `<ul class="bundle-items">${rows}</ul>` : ""}
+  </article>`;
+}
+
+function fmtTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
+function renderBundles(gen) {
+  const root = appRoot();
+  if (!root) return;
+  const items = [];
+  setHtml(
+    root,
+    `
+    ${pageHead(
+      "离线包",
+      "把已同步的模型、镜像与文件带进不能联网的环境：在能访问镜像仓库的机器上导出，拷贝到内网后导入。",
+    )}
+    <div id="bun-msg" aria-live="polite"></div>
+    <section class="panel section-card">
+      <h3>导出</h3>
+      <p class="lead">从镜像仓库打包，格式是标准的 OCI 镜像布局（oras / skopeo 也能读取），导入时逐个文件校验 SHA-256。</p>
+      <form id="bun-add" class="form-grid">
+        <label class="field"><span>类型</span><select id="bun-kind">${Object.entries(SYNC_KINDS)
+          .map(([v, k]) => `<option value="${v}">${esc(k.label)}</option>`)
+          .join("")}</select></label>
+        <label class="field"><span>名称或地址</span><input id="bun-ref" maxlength="512" placeholder="${esc(SYNC_KINDS.image.placeholder)}"></label>
+        <div class="actions full"><button type="submit" class="btn" id="bun-add-btn">加入清单</button></div>
+      </form>
+      <ul id="bun-items" class="bundle-items"></ul>
+      <div class="form-grid">
+        <label class="field"><span>文件名（可选）</span><input id="bun-name" maxlength="128" placeholder="默认 dlmodel-日期-时间.tar"></label>
+        <label class="checkbox-row field"><input type="checkbox" id="bun-sync" checked> 镜像仓库没有的内容先申请同步，再导出</label>
+      </div>
+      <div class="actions"><button type="button" class="primary" id="bun-export" disabled>导出离线包</button></div>
+    </section>
+    <section class="panel section-card">
+      <h3>离线包文件</h3>
+      <p class="lead" id="bun-dir">大文件建议直接拷贝到离线包目录，再在下面导入。</p>
+      <div class="actions">
+        <input type="file" id="bun-file" accept=".tar">
+        <button type="button" class="btn" id="bun-upload">上传</button>
+      </div>
+      <div id="bun-files"></div>
+      <div id="bun-panel"></div>
+    </section>
+    <h3 class="section-title">任务</h3>
+    <div id="bun-jobs" class="task-list"><div class="empty"><div class="skeleton" style="width:40%;margin:0 auto 10px;"></div>加载中…</div></div>`,
+  );
+
+  const renderItems = () => {
+    setHtml(
+      $("bun-items"),
+      items
+        .map(
+          (it, i) => `<li>${esc(SYNC_KINDS[it.kind].label)} · <code>${esc(it.ref)}</code> <button type="button" class="link-btn" data-rm="${i}">移除</button></li>`,
+        )
+        .join(""),
+    );
+    $("bun-export").disabled = !items.length;
+  };
+
+  let refreshing = false;
+  const refresh = async () => {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const data = await apiJson("/api/bundles");
+      if (!stillOn("bundles", gen)) return;
+      $("bun-dir").innerHTML = `大文件建议直接拷贝到离线包目录 <code>${esc(data.dir)}</code>，再在下面导入。`;
+      setHtml(
+        $("bun-files"),
+        data.files.length
+          ? `<table class="net-table bundle-files"><tbody>${data.files
+              .map(
+                (f) => `<tr><td class="mono">${esc(f.name)}</td><td class="hint nowrap">${esc(fmtBytes(f.size))}</td><td class="hint nowrap">${esc(f.modified)}</td>
+                  <td class="nowrap"><button type="button" class="link-btn" data-bfile="inspect" data-name="${esc(f.name)}">查看内容</button>
+                  <button type="button" class="link-btn" data-bfile="import" data-name="${esc(f.name)}">导入</button>
+                  <button type="button" class="link-btn" data-bfile="download" data-name="${esc(f.name)}">下载</button>
+                  <button type="button" class="link-btn danger-text" data-bfile="delete" data-name="${esc(f.name)}">删除</button></td></tr>`,
+              )
+              .join("")}</tbody></table>`
+          : `<p class="muted">还没有离线包。</p>`,
+      );
+      setHtml(
+        $("bun-jobs"),
+        data.jobs.length
+          ? data.jobs.map(bundleJobCard).join("")
+          : `<div class="empty"><strong>还没有任务</strong>导出或导入后在这里查看进度。</div>`,
+      );
+    } catch (err) {
+      const msg = networkMessage(err);
+      if (msg === "unauthorized") return showLogin("登录已过期，请重新登录。");
+      if (stillOn("bundles", gen)) showFlash("bun-msg", "error", msg);
+    } finally {
+      refreshing = false;
+    }
+  };
+
+  $("bun-kind").addEventListener("change", () => {
+    $("bun-ref").placeholder = (SYNC_KINDS[$("bun-kind").value] || SYNC_KINDS.image).placeholder;
+  });
+  $("bun-add").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const ref = $("bun-ref").value.trim();
+    if (!ref) return;
+    items.push({ kind: $("bun-kind").value, ref });
+    $("bun-ref").value = "";
+    renderItems();
+  });
+  $("bun-items").addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-rm]");
+    if (!btn) return;
+    items.splice(Number(btn.getAttribute("data-rm")), 1);
+    renderItems();
+  });
+
+  $("bun-export").addEventListener("click", async () => {
+    const btn = $("bun-export");
+    if (!items.length || btn.disabled) return;
+    setBusy(btn, true, "提交中…");
+    await guarded(
+      async () => {
+        const body = { items, sync_missing: $("bun-sync").checked };
+        const name = $("bun-name").value.trim();
+        if (name) body.name = name.endsWith(".tar") ? name : `${name}.tar`;
+        await apiJson("/api/bundles/export", { method: "POST", body: JSON.stringify(body) });
+        if (!stillOn("bundles", gen)) return;
+        items.length = 0;
+        $("bun-name").value = "";
+        renderItems();
+        showFlash("bun-msg", "ok", "已开始导出，进度见下方任务。");
+        await refresh();
+      },
+      { gen, page: "bundles", flashId: "bun-msg" },
+    );
+    if (document.body.contains(btn)) setBusy(btn, false);
+    renderItems();
+  });
+
+  $("bun-upload").addEventListener("click", async () => {
+    const file = $("bun-file").files[0];
+    const btn = $("bun-upload");
+    if (!file || btn.disabled) return showFlash("bun-msg", "error", "先选择一个 .tar 离线包文件。");
+    setBusy(btn, true, "上传中…");
+    await guarded(
+      async () => {
+        await apiJson(`/api/bundles/upload?name=${encodeURIComponent(file.name)}`, {
+          method: "POST",
+          body: file,
+          headers: { "Content-Type": "application/x-tar" },
+        });
+        if (!stillOn("bundles", gen)) return;
+        $("bun-file").value = "";
+        showFlash("bun-msg", "ok", `已上传 ${file.name}`);
+        await refresh();
+      },
+      { gen, page: "bundles", flashId: "bun-msg" },
+    );
+    if (document.body.contains(btn)) setBusy(btn, false);
+  });
+
+  const panel = $("bun-panel");
+  $("bun-files").addEventListener("click", async (event) => {
+    const btn = event.target.closest("[data-bfile]");
+    if (!btn || !stillOn("bundles", gen)) return;
+    const name = btn.getAttribute("data-name");
+    const act = btn.getAttribute("data-bfile");
+    const path = `/api/bundles/files/${encodeURIComponent(name)}`;
+    await guarded(
+      async () => {
+        if (act === "inspect") {
+          const info = await apiJson(path);
+          setHtml(
+            panel,
+            `<div class="flash info"><strong>${esc(name)}</strong>：${info.items.length} 项，共 ${esc(fmtBytes(info.total_bytes))}，导出于 ${esc(info.created || "")}，来源 <code>${esc(info.source || "")}</code>
+              <ul class="bundle-items">${info.items
+                .map((it) => `<li>${esc(SYNC_KINDS[it.kind]?.label || it.kind)} · <code>${esc(it.ref)}</code> <span class="hint">${esc(fmtBytes(it.size))}</span></li>`)
+                .join("")}</ul></div>`,
+          );
+        } else if (act === "import") {
+          setHtml(
+            panel,
+            `<div class="flash info"><strong>导入 ${esc(name)}</strong>
+              <div class="bundle-import">
+                <label class="checkbox-row"><input type="checkbox" id="bun-to-registry" checked> 推送到镜像仓库（内网所有 dlmodel 都能下载）</label>
+                <label class="checkbox-row"><input type="checkbox" id="bun-to-local"> 写入本机（模型目录、Release 文件、Ollama、Docker）</label>
+                <button type="button" class="primary" id="bun-import-go" data-name="${esc(name)}">开始导入</button>
+              </div></div>`,
+          );
+        } else if (act === "download") {
+          const { url } = await apiJson(`${path}/link`, { method: "POST" });
+          location.href = url;
+        } else if (act === "delete") {
+          if (!confirm(`删除离线包 ${name}？文件会被永久删除。`)) return;
+          await apiJson(path, { method: "DELETE" });
+          setHtml(panel, "");
+          await refresh();
+        }
+      },
+      { gen, page: "bundles", flashId: "bun-msg" },
+    );
+  });
+
+  panel.addEventListener("click", async (event) => {
+    const btn = event.target.closest("#bun-import-go");
+    if (!btn || btn.disabled) return;
+    const to = [];
+    if ($("bun-to-registry")?.checked) to.push("registry");
+    if ($("bun-to-local")?.checked) to.push("local");
+    if (!to.length) return showFlash("bun-msg", "error", "至少选择一个导入位置。");
+    setBusy(btn, true, "提交中…");
+    await guarded(
+      async () => {
+        await apiJson("/api/bundles/import", {
+          method: "POST",
+          body: JSON.stringify({ file: btn.getAttribute("data-name"), to }),
+        });
+        if (!stillOn("bundles", gen)) return;
+        setHtml(panel, "");
+        showFlash("bun-msg", "ok", "已开始导入，进度见下方任务。");
+        await refresh();
+      },
+      { gen, page: "bundles", flashId: "bun-msg" },
+    );
+  });
+
+  $("bun-jobs").addEventListener("click", async (event) => {
+    const btn = event.target.closest("[data-bjob]");
+    if (!btn || btn.disabled) return;
+    const id = btn.getAttribute("data-id");
+    const act = btn.getAttribute("data-bjob");
+    setBusy(btn, true);
+    await guarded(
+      async () => {
+        const path = `/api/bundles/jobs/${encodeURIComponent(id)}${act === "cancel" ? "/cancel" : ""}`;
+        await apiJson(path, { method: act === "cancel" ? "POST" : "DELETE" });
+        if (stillOn("bundles", gen)) await refresh();
+      },
+      { gen, page: "bundles", flashId: "bun-msg" },
+    );
+  });
+
+  (async () => {
+    await refresh();
+    if (stillOn("bundles", gen)) pollTimer = setInterval(() => refresh(), 3000);
+  })();
+}
+
 const VIEWS = {
   download: renderDownload,
   tasks: renderTasks,
   library: renderLibrary,
   deploy: renderDeploy,
   sync: renderSync,
+  bundles: renderBundles,
   services: renderServices,
   settings: renderSettings,
 };

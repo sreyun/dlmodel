@@ -21,7 +21,7 @@
 - 📊 **下载队列** — 多任务并发（1–8）、单文件多连接、进度 / 速率 / ETA（总大小由各源元数据自动测算，测不出时明确标注「总大小未知」而不是给一个假百分比）、失败重试、瞬时 TLS / 网络错误指数退避重试
 - 🛡️ **优雅重启** — 停机时 `queued` / `running` 任务统一停放落库，下次启动自动重新排队并续传，升级 / 重启不丢任务
 - 🔑 **用户名密码登录** — 登录后签发有时效的会话令牌（默认 7 天，改密码即全部失效）；常量时间比较 + 启动门禁（弱口令 / 示例占位值直接拒绝启动）+ 认证失败限速（429）；可选的静态 `ADMIN_TOKEN` 供脚本 / API 调用
-- 🏢 **内网友好** — 设置页直接配置 HTTP 代理；支持客户自己的 Harbor 等私有镜像仓库（账号、自签名证书、HTTP）；一键网络连通性自检，列出需放行的域名
+- 🏢 **内网友好** — 设置页直接配置 HTTP 代理；支持客户自己的 Harbor 等私有镜像仓库（账号、自签名证书、HTTP）；DMZ 级联网关；离线包（OCI 布局，带 SHA-256 校验）进出物理隔离网；一键网络连通性自检，列出需放行的域名
 - 🌏 **跨区域同步，覆盖全部类型** — HF 模型、Ollama 模型、容器镜像、GitHub Release 文件统一下载；国内源都不可用时自动经海外同步端中转（方案 A：GitHub Actions；方案 B：自建海外同步节点），与 docker-registry-mirrors 产物逐字节兼容
 - 🚀 **一键部署与交付** — 已下载模型一键部署为 OpenAI 兼容 API：vLLM 独立 GPU 容器（独立 API Key、自动端口、健康监测、失败原因直给）或 Ollama 常驻显存；自动生成 Base URL / 密钥 / curl / Python 交付说明，页面内在线测试
 - 🤖 **推理服务集成** — Compose profile 一键拉起 Ollama / vLLM；UI 内基于已下载模型路径生成 vLLM 启动命令（模型路径 + 端口，shell 安全引用），支持模型库扫描与 Ollama 本地模型列表 / 拉取
@@ -157,6 +157,9 @@ FastAPI 路由层 ── /api/downloads* /api/deployments* /api/settings /api/mo
 | `SWR_MIRROR_USERNAME` / `SWR_MIRROR_PASSWORD` | 空 | 私有镜像仓库的拉取账号（Harbor robot 账号等）；公共 SWR 留空匿名拉取 |
 | `SWR_MIRROR_CA_FILE` | 空 | 私有镜像仓库的自签名 CA 证书路径（容器内，如 `/data/harbor-ca.crt`）；`SWR_MIRROR` 以 `http://` 开头表示纯 HTTP 仓库 |
 | `HTTPS_PROXY` / `NO_PROXY` | 空 | 出网代理（也可在设置页配置，设置页优先）；会同时透传给 Ollama 容器 |
+| `SYNC_UPSTREAM_MIRROR` / `SYNC_UPSTREAM_USERNAME` / `SYNC_UPSTREAM_PASSWORD` | 空 | 同步节点的上游镜像（DMZ 级联网关：先从这里复制，再请上游同步，最后才走源站） |
+| `SYNC_ORIGIN` | `1` | 同步节点是否允许直连源站；DMZ 不能出网时设 `0` |
+| `SYNC_REGISTRY_CA_FILE` | 空 | 同步节点目标仓库（内网 Harbor）的自签名 CA；`SYNC_REGISTRY` 以 `http://` 开头表示纯 HTTP |
 | `ROLE` | `edge` | `edge`：国内边缘节点（下载 / 部署 / 交付）；`sync`：海外同步节点（见[跨区域同步](#跨区域同步方案-a--b模型镜像与文件)） |
 | `SYNC_BACKEND` | `off` | 边缘节点的同步后端：`github`（方案 A）/ `node`（方案 B）/ `off` |
 | `SYNC_AUTO` / `SYNC_WAIT_HOURS` | `1` / `6` | 国内源都不可用时自动申请同步 / 下载最多等待同步的时长 |
@@ -209,6 +212,10 @@ curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/downloads
 | `GET /api/downloads/{id}/events` | SSE 进度流（仅 Bearer 头，见[常见问题](#常见问题--故障排查)第 4 条） |
 | `GET` / `PUT /api/settings` | 读写设置（Token / Webhook 脱敏回显，明文不回传；PUT 仅改非 `None` 字段） |
 | `POST /api/settings/notify-test` | 推送测试消息 |
+| `GET /api/bundles` | 离线包文件与导出 / 导入任务 |
+| `POST /api/bundles/export` / `POST /api/bundles/import` | 导出（`items`、`name`、`sync_missing`）/ 导入（`file`、`to`: `registry` / `local`） |
+| `GET /api/bundles/files/{name}` · `POST …/{name}/link` · `DELETE …/{name}` | 查看内容 · 获取 10 分钟有效的下载链接 · 删除 |
+| `POST /api/bundles/upload?name=` | 上传离线包（请求体为 tar；大文件建议直接拷贝到离线包目录） |
 | `POST /api/settings/network-check` | 网络连通性自检（可带 `proxy_url` 先试用未保存的代理）；返回各项结果、建议与需放行的域名 |
 | `GET /api/models` · `DELETE /api/models/{id}` | 模型库扫描（路径 / 占用大小）与删除（**会删除磁盘上的模型目录**，任务记录删除则不动文件） |
 | `GET /api/services/ollama/health` · `…/models` · `POST …/pull` | Ollama 健康、本地模型列表、拉取（tag 可覆盖；拉取返回 202 和任务 `id`，进度走下载任务接口） |
@@ -321,8 +328,8 @@ SYNC_GITHUB_TOKEN=github_pat_xxx                  # 该仓库协作者的细粒�
 |---|---|
 | 能上国内公网，海外源站不通 | 默认的国内镜像即可；缺少的内容用方案 B 同步节点补，或在设置页配置代理 |
 | 只能经 HTTP 代理出网 | 在 **设置 → 网络与代理** 填代理地址，保存即生效；没有同步节点也能直接从源站下载 |
-| 只能访问内网 / DMZ | 把 `SWR_MIRROR` 指向客户内网的 Harbor（或 SWR 企业版、registry:2），在 DMZ 把内容同步进去 |
-| 完全物理隔离 | 需要离线导入（规划中） |
+| 只能访问内网 / DMZ | 把 `SWR_MIRROR` 指向客户内网的 Harbor（或 SWR 企业版、registry:2），在 DMZ 放一台**级联网关**自动补齐（见下） |
+| 完全物理隔离 | 用**离线包**：在外网导出，拷贝进隔离网后导入（见下） |
 
 **代理**（设置 → 网络与代理）：
 - 只支持 HTTP 代理，可带 `用户名:密码@`。Clash、V2Ray、Squid 都提供 HTTP 端口。
@@ -337,6 +344,25 @@ SYNC_GITHUB_TOKEN=github_pat_xxx                  # 该仓库协作者的细粒�
 - 自签名证书：`SWR_MIRROR_CA_FILE`，把证书放进 `HOST_DATA_DIR` 后填 `/data/xxx.crt`。设置后，镜像仓库的下载改用内置 HTTP 下载器，因为 aria2 容器看不到这个证书。
 - 容器镜像由 Docker 守护进程拉取：账号会随每次拉取附带（不写入守护进程）；HTTP 仓库要加进 `insecure-registries`，自签名证书要放到 `/etc/docker/certs.d/<仓库>/ca.crt`。
 - 产物格式与 docker-registry-mirrors 完全一致，所以可以用方案 B 节点或任意 OCI 复制工具（skopeo、regctl、Harbor 复制规则）把公网镜像同步进内网仓库。
+
+**DMZ 级联网关**（内网只能访问 DMZ 时）：
+- 在 DMZ 放一台同步节点（`docker-compose.sync.yml`，`ROLE=sync`），写入客户内网的 Harbor：`SYNC_REGISTRY=http://harbor.corp:8080/mirror` 加推送账号；自签名证书用 `SYNC_REGISTRY_CA_FILE`。
+- 设 `SYNC_UPSTREAM_MIRROR=swr.cn-east-3.myhuaweicloud.com/sreyun`。网关依次尝试：
+  1. 上游镜像已有：直接复制进 Harbor（四种类型通用，保留摘要，HF 快照同时打上提交号标签）；
+  2. Harbor 已有：直接完成；
+  3. 在网关上配置了 `SYNC_BACKEND`（方案 A 或海外同步节点）：先请上游同步，等上游镜像出现后再复制；
+  4. 源站直连（经代理或 DMZ 自身网络）；DMZ 不能出网时设 `SYNC_ORIGIN=0` 关闭这一步。
+- 内网 dlmodel 设 `SWR_MIRROR=<Harbor>`（加拉取账号）、`SYNC_BACKEND=node`、`SYNC_NODE_URL=<网关>`、`SYNC_NODE_TOKEN=<网关的 SYNC_API_TOKEN>`。内网下载缺内容时会自动经网关补齐，全程只访问 DMZ。
+- 网关的「同步」页会显示当前的级联顺序。
+
+**离线包**（完全物理隔离的环境，「离线包」页）：
+- **导出**：在能访问镜像仓库的 dlmodel 上（国内 edge、DMZ 网关或海外节点都可以）选好要带走的内容，四种类型可以混在一起，生成一个 `.tar`。镜像仓库里没有的内容，勾选后会先申请同步，同步完成再导出。
+- **格式**：标准的 OCI 镜像布局（`oci-layout`、`index.json`、`blobs/sha256/…`），另附 `dlmodel-bundle.json` 说明清单。oras、skopeo、crane 等工具也能直接读取。
+- **搬运**：文件保存在 `{HOST_MODEL_ROOT}/bundles/`，可以在页面下载。大文件建议直接用移动硬盘或摆渡机拷贝到隔离网同一目录；小文件也可以在页面上传。
+- **导入**：每个文件边读边校验 SHA-256，校验失败的条目不会写入。可选导入位置：
+  - **推送到镜像仓库**（`SWR_MIRROR` 指向的内网 Harbor，账号需要推送权限）：内网所有 dlmodel 照常下载，HF 快照会同时打上提交号标签；
+  - **写入本机**：HF 模型写入 `hf/<org>/<model>`，Release 文件写入 `files/…`，Ollama 模型写入 Ollama 模型目录；容器镜像按本机架构选出对应平台，通过 `docker load` 导入并恢复原名。
+- 一次只运行一个导出或导入任务（大量磁盘读写）。服务重启会中断进行中的任务，需要重新发起。
 
 **连通性自检**（设置 → 网络与代理 → 检测网络连通性）：
 - 逐项检测镜像仓库（含账号验证）、同步后端、魔搭、HF 镜像、HF 官方、Ollama 官方、GitHub，以及本机的 aria2、Ollama、Docker。

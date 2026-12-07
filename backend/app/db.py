@@ -129,6 +129,22 @@ async def init_db(db_path: str) -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bundle_jobs (
+                id TEXT PRIMARY KEY,
+                direction TEXT NOT NULL,
+                file TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress_bytes INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER,
+                message TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         await db.commit()
 
 

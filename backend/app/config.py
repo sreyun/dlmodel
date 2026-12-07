@@ -75,6 +75,14 @@ class Settings(BaseSettings):
     sync_registry: str = ""  # "<registry>/<namespace>"
     sync_registry_username: str | None = None
     sync_registry_password: str | None = None
+    sync_registry_ca_file: str = ""  # self-signed destination (a customer's intranet Harbor)
+    # Cascade (DMZ gateway): before pulling from the origins, copy from an upstream
+    # mirror ("<registry>/<namespace>", e.g. the public SWR); if it lacks the
+    # artifact and SYNC_BACKEND is set here, ask that upstream to sync first.
+    sync_upstream_mirror: str = ""
+    sync_upstream_username: str | None = None
+    sync_upstream_password: str | None = None
+    sync_origin: bool = True  # last resort: pull from the origins (needs internet / proxy)
     sync_swr_ak: str | None = None  # Huawei SWR long-term login derived from AK/SK
     sync_swr_sk: str | None = None
     sync_swr_make_public: bool = False  # SWR: mark synced repos public (anonymous pulls)
@@ -112,6 +120,8 @@ class Settings(BaseSettings):
         "sync_hf_token",
         "swr_mirror_username",
         "swr_mirror_password",
+        "sync_upstream_username",
+        "sync_upstream_password",
         mode="before",
     )
     @classmethod

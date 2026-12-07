@@ -1131,3 +1131,13 @@ tr:last-child > td { border-bottom: 0; }
 .net-allow-head h4 { margin: 0; font-size: 0.95rem; }
 .net-table .mono { word-break: break-all; }
 .nowrap { white-space: nowrap; }
+
+/* 离线包 */
+.bundle-items { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 4px; font-size: 0.88rem; }
+.bundle-items li.error { color: var(--danger); }
+.bundle-files td:first-child { width: auto; min-width: 180px; }
+.bundle-import { display: grid; gap: 8px; margin-top: 10px; justify-items: start; }
+.section-title { margin: 22px 0 10px; font-size: 1rem; }
+.link-btn { background: none; border: 0; padding: 0 4px; color: var(--accent); cursor: pointer; font: inherit; }
+.link-btn:hover { text-decoration: underline; }
+.link-btn.danger-text { color: var(--danger); }

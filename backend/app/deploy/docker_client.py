@@ -172,6 +172,30 @@ class DockerClient:
     async def update_container(self, ref: str, body: dict) -> None:
         await self._request("POST", f"/containers/{ref}/update", json=body)
 
+    async def load_image(self, chunks: AsyncIterator[bytes]) -> None:
+        """``docker load`` a tar streamed from ``chunks`` (docker-archive format)."""
+        try:
+            async with self._client.stream(
+                "POST",
+                "/images/load",
+                params={"quiet": "1"},
+                content=chunks,
+                headers={"Content-Type": "application/x-tar"},
+                timeout=httpx.Timeout(connect=5.0, read=1800.0, write=1800.0, pool=10.0),
+            ) as resp:
+                if resp.status_code >= 400:
+                    await resp.aread()
+                    raise DockerError(resp.status_code, _message(resp))
+                async for line in resp.aiter_lines():
+                    try:
+                        event = json.loads(line) if line.strip() else {}
+                    except ValueError:
+                        continue
+                    if event.get("error"):
+                        raise DockerError(500, str(event["error"]))
+        except httpx.TransportError as exc:
+            raise DockerUnavailable(f"无法连接 Docker：{exc.__class__.__name__} {exc}") from exc
+
     async def tag_image(self, source: str, repo: str, tag: str) -> None:
         await self._request("POST", f"/images/{source}/tag", params={"repo": repo, "tag": tag})
 
