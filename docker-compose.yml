@@ -52,6 +52,15 @@ x-web-env: &web-env
   DEPLOY_PUBLIC_HOST: ${DEPLOY_PUBLIC_HOST:-}
   OLLAMA_PORT: ${OLLAMA_PORT:-11434}
   DEPLOY_READY_TIMEOUT: ${DEPLOY_READY_TIMEOUT:-1800}
+  # Cross-region sync (README「跨区域同步」). This stack is the domestic edge;
+  # the overseas node uses docker-compose.sync.yml. Tokens belong in .env only.
+  ROLE: ${ROLE:-edge}
+  SYNC_BACKEND: ${SYNC_BACKEND:-off}
+  SYNC_AUTO: ${SYNC_AUTO:-1}
+  SYNC_WAIT_HOURS: ${SYNC_WAIT_HOURS:-6}
+  SYNC_GITHUB_REPO: ${SYNC_GITHUB_REPO:-sreyun/docker-registry-mirrors}
+  SYNC_GITHUB_MODE: ${SYNC_GITHUB_MODE:-issue}
+  SYNC_NODE_URL: ${SYNC_NODE_URL:-}
   # Web UI login. ADMIN_TOKEN is optional (scripts / API Bearer token; also the
   # login password when ADMIN_PASSWORD is unset, for older deployments).
   ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
@@ -139,6 +148,11 @@ services:
       - "${OLLAMA_BIND:-127.0.0.1}:${OLLAMA_PORT:-11434}:11434"
     volumes:
       - ${HOST_MODEL_ROOT:-./data/models}/ollama:/root/.ollama
+    # Pulls from the Ollama library are made by this server, not by web: in a
+    # proxy-only network set HTTPS_PROXY in .env (web gets it via env_file).
+    environment:
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,web,aria2}
     networks: [dlmodel]
     restart: unless-stopped
     healthcheck:

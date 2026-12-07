@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app import netproxy
 from app.auth import require_admin
 from app.config import get_settings, optional_secret
 from app.db import delete_setting, get_many_settings, set_setting
@@ -29,6 +30,7 @@ _MERGE_KEYS = (
     "notify_on_cancelled",
 )
 _INT_KEYS = frozenset({"download_concurrency", "aria2_connections"})
+_PROXY_KEYS = ("proxy_url", "proxy_scope", "proxy_no_proxy")
 _TOKEN_KEYS = frozenset({"hf_token", "modelscope_api_token"})
 _WEBHOOK_KEYS = frozenset(
     {
@@ -99,6 +101,11 @@ class SettingsUpdate(BaseModel):
     clear_notify_dingtalk_webhook: bool = False
     clear_notify_feishu_webhook: bool = False
     clear_notify_wecom_webhook: bool = False
+    # Outbound proxy (see app/netproxy.py); stored in SQLite only.
+    proxy_url: str | None = Field(default=None, max_length=512)
+    proxy_scope: str | None = Field(default=None, pattern="^(all|overseas)$")
+    proxy_no_proxy: str | None = Field(default=None, max_length=2048)
+    clear_proxy_url: bool = False
 
 
 class NotifyTestRequest(BaseModel):
@@ -257,11 +264,65 @@ async def apply_sqlite_overrides() -> None:
         if not _usable_override(key, raw):
             continue
         os.environ[env_name] = str(raw)
+    await apply_proxy()
+
+
+async def _stored_proxy() -> tuple[str | None, str, str]:
+    stored = await get_many_settings(_PROXY_KEYS)
+    url = optional_secret(stored.get("proxy_url"))
+    scope = stored.get("proxy_scope") or "all"
+    return url, scope if scope in netproxy.SCOPES else "all", stored.get("proxy_no_proxy") or ""
+
+
+async def apply_proxy() -> None:
+    url, scope, no_proxy = await _stored_proxy()
+    netproxy.apply(get_settings(), url, scope, netproxy.parse_hosts(no_proxy))
+
+
+async def proxy_public() -> dict:
+    url, scope, no_proxy = await _stored_proxy()
+    effective = netproxy.current()
+    return {
+        "proxy_set": bool(url),
+        "proxy_preview": netproxy.mask(url),
+        "proxy_scope": scope,
+        "proxy_no_proxy": no_proxy,
+        "proxy_effective": netproxy.mask(effective.get("url")),
+        "proxy_source": effective.get("source"),
+    }
+
+
+async def _save_proxy(updates: dict) -> bool:
+    """Persist the proxy fields of a settings update; True when anything changed."""
+    changed = False
+    if updates.pop("clear_proxy_url", False):
+        updates.pop("proxy_url", None)
+        await delete_setting("proxy_url")
+        changed = True
+    if "proxy_url" in updates:
+        raw = (updates.pop("proxy_url") or "").strip()
+        if raw:
+            try:
+                await set_setting("proxy_url", netproxy.normalize(raw))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            await delete_setting("proxy_url")
+        changed = True
+    if updates.get("proxy_scope") is not None:
+        await set_setting("proxy_scope", updates.pop("proxy_scope"))
+        changed = True
+    if "proxy_no_proxy" in updates:
+        hosts = netproxy.parse_hosts(updates.pop("proxy_no_proxy"))
+        await set_setting("proxy_no_proxy", ",".join(hosts))
+        changed = True
+    updates.pop("proxy_scope", None)
+    return changed
 
 
 @router.get("/api/settings")
 async def get_settings_route(_: None = Depends(require_admin)) -> dict:
-    return public_settings(await effective_settings())
+    return {**public_settings(await effective_settings()), **await proxy_public()}
 
 
 @router.put("/api/settings")
@@ -271,6 +332,7 @@ async def put_settings_route(
     _: None = Depends(require_admin),
 ) -> dict:
     updates = body.model_dump(exclude_unset=True)
+    await _save_proxy(updates)
     clear_map = {
         "clear_hf_token": ("hf_token", "HF_TOKEN"),
         "clear_modelscope_api_token": ("modelscope_api_token", "MODELSCOPE_API_TOKEN"),
@@ -315,13 +377,90 @@ async def put_settings_route(
         if queue is not None and hasattr(queue, "resize"):
             await queue.resize(int(updates["download_concurrency"]))
 
-    return public_settings(await effective_settings())
+    return {**public_settings(await effective_settings()), **await proxy_public()}
+
+
+class NetworkCheckRequest(BaseModel):
+    # Present: try this proxy ("" = direct) before saving it; absent: the saved setup.
+    proxy_url: str | None = Field(default=None, max_length=512)
+    proxy_scope: str | None = Field(default=None, pattern="^(all|overseas)$")
+    proxy_no_proxy: str | None = Field(default=None, max_length=2048)
+
+
+@router.post("/api/settings/network-check")
+async def network_check_route(
+    body: NetworkCheckRequest | None = None, _: None = Depends(require_admin)
+) -> dict:
+    from app import demo, diagnostics
+
+    body = body or NetworkCheckRequest()
+    if demo.enabled():
+        return _demo_network_check()
+    settings = get_settings()
+    if "proxy_url" in body.model_fields_set:
+        raw = (body.proxy_url or "").strip()
+        try:
+            url = netproxy.normalize(raw) if raw else None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _, saved_scope, saved_extra = await _stored_proxy()
+        scope = body.proxy_scope or saved_scope
+        extra = netproxy.parse_hosts(
+            body.proxy_no_proxy if body.proxy_no_proxy is not None else saved_extra
+        )
+        route = diagnostics.Route(url, netproxy.plan(settings, url, scope, extra) if url else [])
+        source = "test"
+    else:
+        state = netproxy.current()
+        route = diagnostics.Route(state.get("url"), state.get("no_proxy") or [])
+        source = state.get("source")
+    report = await diagnostics.run(settings, await effective_settings(), route)
+    report["proxy"]["source"] = source
+    return report
+
+
+def _demo_network_check() -> dict:
+    """Demo mode: a fixed, plausible report; no outbound probes from a public demo."""
+    rows = [
+        ("mirror", "国内镜像与同步", "国内镜像仓库", "ok", "可访问（匿名拉取）", 38),
+        ("sync", "国内镜像与同步", "海外同步后端（方案 B）", "ok", "可访问，凭据有效", 162),
+        ("modelscope", "模型与文件源站", "魔搭社区 ModelScope", "ok", "可访问", 45),
+        ("hf_mirror", "模型与文件源站", "HF 镜像站", "ok", "可访问", 71),
+        ("huggingface", "模型与文件源站", "Hugging Face 官方", "fail",
+         "连接超时：多半被防火墙拦截，需要放行该域名或配置代理", None),
+        ("github", "模型与文件源站", "GitHub（Release 文件）", "warn",
+         "可连接，但服务端返回 HTTP 502", 2890),
+        ("aria2", "本机服务", "aria2 下载器", "ok", "可用（多线程下载）", None),
+        ("docker", "本机服务", "Docker 守护进程", "ok", "守护进程代理：未设置", None),
+    ]
+    checks = [
+        {"id": i, "group": g, "name": n, "target": "", "status": st, "detail": d,
+         "via": "local" if g == "本机服务" else "direct", "latency_ms": ms, "hints": []}
+        for i, g, n, st, d, ms in rows
+    ]
+    summary = {k: sum(c["status"] == k for c in checks) for k in ("ok", "warn", "fail", "skip")}
+    return {
+        "proxy": {"url": None, "no_proxy": [], "source": None},
+        "checks": checks,
+        "summary": summary,
+        "allowlist": [
+            {"host": "swr.cn-east-3.myhuaweicloud.com", "why": "国内镜像仓库", "required": True},
+            {"host": "*.myhuaweicloud.com", "why": "SWR 下载会跳转到华为云对象存储",
+             "required": True},
+        ],
+        "advice": ["演示模式：以上为模拟结果，不会真正发起网络探测。"],
+        "demo": True,
+    }
 
 
 @router.post("/api/settings/notify-test")
 async def notify_test_route(
     body: NotifyTestRequest, _: None = Depends(require_admin)
 ) -> dict:
+    from app import demo
+
+    if demo.enabled():
+        return await _demo_notify_test(body)
     settings = await effective_settings()
     channels = (
         ["dingtalk", "feishu", "wecom"]
@@ -379,3 +518,17 @@ async def notify_test_route(
             )
         raise HTTPException(status_code=400, detail=detail)
     return {"ok": True, "results": results}
+
+
+async def _demo_notify_test(body: NotifyTestRequest) -> dict:
+    """Demo mode: report what would be sent, without any outbound request."""
+    settings = await effective_settings()
+    channels = ["dingtalk", "feishu", "wecom"] if body.channel == "all" else [body.channel]
+    results: dict[str, str] = {}
+    for channel in channels:
+        typed = optional_secret(getattr(body, f"notify_{channel}_webhook", None))
+        saved = settings.get(f"notify_{channel}_webhook")
+        results[channel] = "ok" if (typed or saved) else "未配置"
+    if not any(status == "ok" for status in results.values()):
+        raise HTTPException(status_code=400, detail="没有可测试的 Webhook，请先填写至少一个。")
+    return {"ok": True, "results": results, "demo": True}

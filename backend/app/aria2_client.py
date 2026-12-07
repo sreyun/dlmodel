@@ -108,6 +108,9 @@ class Aria2Client:
         }
         if headers:
             options["header"] = list(headers)
+        from app import netproxy
+
+        options.update(netproxy.aria2_options(uris[0]))
         result = await self._call(
             "aria2.addUri",
             self._auth_params(uris, options),

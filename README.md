@@ -21,6 +21,8 @@
 - 📊 **下载队列** — 多任务并发（1–8）、单文件多连接、进度 / 速率 / ETA（总大小由各源元数据自动测算，测不出时明确标注「总大小未知」而不是给一个假百分比）、失败重试、瞬时 TLS / 网络错误指数退避重试
 - 🛡️ **优雅重启** — 停机时 `queued` / `running` 任务统一停放落库，下次启动自动重新排队并续传，升级 / 重启不丢任务
 - 🔑 **用户名密码登录** — 登录后签发有时效的会话令牌（默认 7 天，改密码即全部失效）；常量时间比较 + 启动门禁（弱口令 / 示例占位值直接拒绝启动）+ 认证失败限速（429）；可选的静态 `ADMIN_TOKEN` 供脚本 / API 调用
+- 🏢 **内网友好** — 设置页直接配置 HTTP 代理；支持客户自己的 Harbor 等私有镜像仓库（账号、自签名证书、HTTP）；一键网络连通性自检，列出需放行的域名
+- 🌏 **跨区域同步，覆盖全部类型** — HF 模型、Ollama 模型、容器镜像、GitHub Release 文件统一下载；国内源都不可用时自动经海外同步端中转（方案 A：GitHub Actions；方案 B：自建海外同步节点），与 docker-registry-mirrors 产物逐字节兼容
 - 🚀 **一键部署与交付** — 已下载模型一键部署为 OpenAI 兼容 API：vLLM 独立 GPU 容器（独立 API Key、自动端口、健康监测、失败原因直给）或 Ollama 常驻显存；自动生成 Base URL / 密钥 / curl / Python 交付说明，页面内在线测试
 - 🤖 **推理服务集成** — Compose profile 一键拉起 Ollama / vLLM；UI 内基于已下载模型路径生成 vLLM 启动命令（模型路径 + 端口，shell 安全引用），支持模型库扫描与 Ollama 本地模型列表 / 拉取
 - 📱 **消息推送** — 钉钉 / 飞书 / 企业微信群机器人，按事件（开始 / 完成 / 失败 / 取消）开关，出站地址白名单校验，Token 脱敏回显
@@ -152,6 +154,19 @@ FastAPI 路由层 ── /api/downloads* /api/deployments* /api/settings /api/mo
 | `ARIA2_PUID` / `ARIA2_PGID` | `0` / `0` | aria2 运行身份；需与模型卷可写权限匹配 |
 | `OLLAMA_IMAGE` / `OLLAMA_BIND` / `OLLAMA_PORT` | `ollama/ollama:latest` / `127.0.0.1` / `11434` | `--profile ollama` 的镜像、绑定与端口（Ollama 无鉴权，默认仅本机） |
 | `VLLM_BIND` / `VLLM_PORT` / `VLLM_RUNTIME` | `127.0.0.1` / `8000` / `nvidia` | `--profile vllm` 的绑定、端口与容器运行时 |
+| `SWR_MIRROR_USERNAME` / `SWR_MIRROR_PASSWORD` | 空 | 私有镜像仓库的拉取账号（Harbor robot 账号等）；公共 SWR 留空匿名拉取 |
+| `SWR_MIRROR_CA_FILE` | 空 | 私有镜像仓库的自签名 CA 证书路径（容器内，如 `/data/harbor-ca.crt`）；`SWR_MIRROR` 以 `http://` 开头表示纯 HTTP 仓库 |
+| `HTTPS_PROXY` / `NO_PROXY` | 空 | 出网代理（也可在设置页配置，设置页优先）；会同时透传给 Ollama 容器 |
+| `ROLE` | `edge` | `edge`：国内边缘节点（下载 / 部署 / 交付）；`sync`：海外同步节点（见[跨区域同步](#跨区域同步方案-a--b模型镜像与文件)） |
+| `SYNC_BACKEND` | `off` | 边缘节点的同步后端：`github`（方案 A）/ `node`（方案 B）/ `off` |
+| `SYNC_AUTO` / `SYNC_WAIT_HOURS` | `1` / `6` | 国内源都不可用时自动申请同步 / 下载最多等待同步的时长 |
+| `SYNC_GITHUB_REPO` / `SYNC_GITHUB_TOKEN` / `SYNC_GITHUB_MODE` | `sreyun/docker-registry-mirrors` / 空 / `issue` | 方案 A：仓库、协作者 Token、触发方式（`issue` 或 `dispatch`） |
+| `SYNC_NODE_URL` / `SYNC_NODE_TOKEN` | 空 | 方案 B：同步节点地址与其 `SYNC_API_TOKEN` |
+| `SYNC_REGISTRY` | 同 `SWR_MIRROR` | 同步节点的目标仓库 `<域名>/<命名空间>` |
+| `SYNC_REGISTRY_USERNAME` / `SYNC_REGISTRY_PASSWORD` 或 `SYNC_SWR_AK` / `SYNC_SWR_SK` | 空 | 同步节点的推送凭据（SWR 可用 AK/SK 自动换算登录） |
+| `SYNC_SWR_MAKE_PUBLIC` / `SYNC_API_TOKEN` / `SYNC_HF_TOKEN` | `0` / 空 / 空 | 同步后设为公开 / 边缘节点访问同步节点的令牌 / 同步受限模型用的 HF Token |
+| `SYNC_HF_MAX_GB` / `SYNC_FILE_MAX_GB` / `SYNC_IMAGE_MAX_GB` | `40` / `2` / `200` | 单次同步的大小上限 |
+| `DEMO_MODE` | `0` | 演示模式：启动时重置为模拟数据（任务、模型库、部署），下载 / 部署 / 推送全部仿真、不访问外网，登录页提供「一键进入演示」（使用 `ADMIN_USERNAME` / `ADMIN_PASSWORD`，会公开显示），退出不影响其他访客；**仅用于对外演示，切勿用于生产** |
 | `ALLOW_INSECURE_ADMIN` | `0` | 仅开发 / 测试：跳过弱口令启动门禁，**切勿在暴露的主机上开启** |
 
 设置页（写 SQLite）中的 `HF_TOKEN` / `MODELSCOPE_API_TOKEN` 优先于同名环境变量，便于网页端热改。`NOTIFY_*`、`VERIFY_DOWNLOADS`、`FORWARDED_ALLOW_IPS`、`VLLM_MODEL`、`DEPLOY_HOST_MODEL_ROOT` 只通过 `.env` 传入（写在 shell 环境变量里不会生效）。
@@ -182,7 +197,7 @@ curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/downloads
 
 | 方法与路径 | 说明 |
 |------------|------|
-| `POST /api/downloads` | 新建任务。请求体 `{name, source: auto\|modelscope\|huggingface\|ollama, target: vllm\|ollama, revision?}`；同名同目标已有活跃任务（含 `paused`）时返回 `400` |
+| `POST /api/downloads` | 新建任务。请求体 `{name, source: auto\|modelscope\|huggingface\|ollama\|mirror\|origin, target: vllm\|ollama\|image\|file, revision?}`（`mirror` / `origin` 仅用于镜像与文件）；同名同目标已有活跃任务（含 `paused`）时返回 `400` |
 | `GET /api/downloads` | 任务列表（含 `progress_bytes` / `total_bytes` / `speed_bps`） |
 | `GET /api/downloads/{id}` | 单个任务 |
 | `POST /api/downloads/{id}/pause` | 暂停 `queued` / `running` 任务（`400` = 状态非法） |
@@ -194,9 +209,12 @@ curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/downloads
 | `GET /api/downloads/{id}/events` | SSE 进度流（仅 Bearer 头，见[常见问题](#常见问题--故障排查)第 4 条） |
 | `GET` / `PUT /api/settings` | 读写设置（Token / Webhook 脱敏回显，明文不回传；PUT 仅改非 `None` 字段） |
 | `POST /api/settings/notify-test` | 推送测试消息 |
+| `POST /api/settings/network-check` | 网络连通性自检（可带 `proxy_url` 先试用未保存的代理）；返回各项结果、建议与需放行的域名 |
 | `GET /api/models` · `DELETE /api/models/{id}` | 模型库扫描（路径 / 占用大小）与删除（**会删除磁盘上的模型目录**，任务记录删除则不动文件） |
 | `GET /api/services/ollama/health` · `…/models` · `POST …/pull` | Ollama 健康、本地模型列表、拉取（tag 可覆盖；拉取返回 202 和任务 `id`，进度走下载任务接口） |
 | `GET /api/services/vllm/health` · `…/launch-command` | vLLM 健康、启动命令生成 |
+| `GET /api/sync/capabilities` · `GET` / `POST /api/sync/jobs` | 同步角色与后端状态 / 同步记录 / 申请同步（`{kind: image\|ollama\|hf\|file, ref}`；同步节点上也接受 `SYNC_API_TOKEN`） |
+| `GET /api/sync/jobs/{id}` · `POST …/refresh` · `POST …/cancel` · `DELETE …` | 查询 / 立即刷新远端状态 / 取消 / 删除记录 |
 | `GET /api/deployments/capabilities` | 部署环境检查（Docker 是否可用、GPU 运行时、默认镜像、对外主机） |
 | `GET` / `POST /api/deployments` | 部署列表（密钥脱敏）/ 新建部署（请求体 `{engine: vllm\|ollama, model, name?, port?, gpus?, served_name?, gpu_memory_utilization?, max_model_len?, dtype?, quantization?, tensor_parallel_size?, extra_args?, image?, trust_remote_code?, keep_alive?}`，返回 202 与完整 API Key） |
 | `GET /api/deployments/{id}` | 部署详情（含完整 API Key） |
@@ -241,6 +259,90 @@ curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/downloads
 - 新部署默认使用 `VLLM_IMAGE`（默认 `vllm/vllm-openai:v0.11.2`；国内可改为 `swr.cn-east-3.myhuaweicloud.com/sreyun/docker.io/vllm/vllm-openai:v0.11.2`），单个部署也可在高级参数里指定镜像。vLLM 自带的 `--api-key` 只保护 `/v1/*`，dlmodel 会额外注入一个鉴权中间件（`--middleware`，文件位于 `{HOST_MODEL_ROOT}/.dlmodel/vllm_auth/`，只读挂载）把其余路由也保护起来；自选镜像需为支持 `vllm serve` 与 `--middleware` 的版本（约 v0.6 起）。
 - 已被部署的模型在模型库中无法删除（先删部署）；删除部署只删容器，不动模型文件。
 - **安全**：Docker socket 等同宿主机 root 权限，启用后请务必使用强 `ADMIN_PASSWORD`、仅在可信网络开放 8080；附加参数中 `--api-key` / `--port` / `--model` 等由系统接管的参数会被拒绝，「信任远程代码」默认关闭。
+
+## 跨区域同步（方案 A + B）：模型、镜像与文件
+
+dlmodel 现在覆盖 docker-registry-mirrors 的全部类型，并能在不同区域之间互补：**海外负责「拿得到」，国内负责「用得快」，镜像仓库在中间负责「存得住、可校验」。**
+
+```
+海外（直连源站）                          镜像仓库（SWR / Harbor / ACR…）              国内（离用户和 GPU 近）
+方案 A：GitHub Actions 工作流  ─┐                                                  ┌─ dlmodel（ROLE=edge）
+方案 B：dlmodel（ROLE=sync）    ─┴─► 推送：镜像 · Ollama · HF 模型 · Release 文件 ─►─┤  下载 · 部署 · 交付
+                                                                                   └─ swr-mirror CLI / curl 脚本
+```
+
+| 类型 | 下载页选择 | 来源顺序（「自动」） | 国内落地位置 |
+|------|-----------|--------------------|-------------|
+| HF 模型 | HF 模型 | 国内镜像 → 魔搭 → HF 镜像 → **海外中转** | `{HOST_MODEL_ROOT}/hf/<组织>/<模型>` |
+| Ollama 模型 | Ollama 模型 | 国内镜像 → Ollama 官方库 → **海外中转**（需 `--profile ollama`） | Ollama 模型目录 |
+| 容器镜像 | 容器镜像 | 国内镜像 → **海外中转** → 源站（需启用 Docker socket） | 本机 Docker，并以原名打标签（`docker run nginx:1.27` 照常可用） |
+| Release 文件 | Release 文件 | 国内镜像 → **海外中转** → GitHub | `{HOST_MODEL_ROOT}/files/github.com/<用户>/<仓库>/<标签>/<文件>` |
+
+「海外中转」= 国内源都不可用时，dlmodel 自动向海外同步端申请同步，任务卡片显示「海外同步中 63%…」，同步完成后自动从国内镜像下载。也可以在「同步」页手动申请（提前预热），同步完成的记录可一键下载。镜像仓库是唯一事实来源：只有内容真的出现在仓库里，才算同步成功。
+
+**方案 A：复用 GitHub Actions（零服务器）**——国内 dlmodel 的 `.env`：
+
+```ini
+SYNC_BACKEND=github
+SYNC_GITHUB_REPO=sreyun/docker-registry-mirrors   # 或你 Fork 的仓库
+SYNC_GITHUB_TOKEN=github_pat_xxx                  # 该仓库协作者的细粒度 Token：Issues 读写
+# SYNC_GITHUB_MODE=dispatch                       # 改用 workflow_dispatch（Token 还需 Actions 读写）
+```
+
+默认以「带标签的 issue」触发（与仓库的 issue 模板完全一致），状态从 issue 标签读取。Token 账号必须是仓库协作者：否则 GitHub 会丢弃标签、工作流不会触发（dlmodel 会直接报出这个原因）。受 Actions 限制：单次 6 小时、HF 模型默认 ≤ 40 GB、文件 ≤ 2 GiB。
+
+**方案 B：自建海外同步节点（无时长 / 磁盘限制，可审计）**
+
+1. 在海外服务器上：`cp .env.example .env`，填写「Sync node」一节，然后 `docker compose -f docker-compose.sync.yml up -d`：
+   ```ini
+   ADMIN_PASSWORD=<强密码>
+   SYNC_REGISTRY=swr.cn-east-3.myhuaweicloud.com/<命名空间>
+   SYNC_SWR_AK=<仅有 SWR 权限的子用户 AK>       # 或 SYNC_REGISTRY_USERNAME / SYNC_REGISTRY_PASSWORD
+   SYNC_SWR_SK=<SK>
+   SYNC_SWR_MAKE_PUBLIC=1                       # 同步后设为公开，国内可匿名下载
+   SYNC_API_TOKEN=<≥16 位随机串>
+   ```
+   用反向代理加上 HTTPS 后对外提供（默认只监听 `127.0.0.1:8090`）。
+2. 国内 dlmodel 的 `.env`：`SYNC_BACKEND=node`、`SYNC_NODE_URL=https://<同步节点>`、`SYNC_NODE_TOKEN=<上面的 SYNC_API_TOKEN>`，并确保 `SWR_MIRROR` 与同步节点的 `SYNC_REGISTRY` 指向同一个仓库。
+
+同步节点用 Python 原生实现了 docker-registry-mirrors 的全部同步能力，产物逐字节兼容（同一套命名规则，`tests/test_sync_refs.py` 直接复用其 Go 测试用例）：
+
+- **容器镜像 / Ollama 模型**：保留摘要，多架构全部复制，目标已是最新时跳过。
+- **HF 模型**：逐文件流式上传并校验 sha256，已上传的文件自动跳过，重试即续传。输出 `application/vnd.sreyun.hf-model.v1` 清单，打提交和分支两个标签。
+- **Release 文件**：单层 `application/vnd.sreyun.file.v1` 制品，记录来源地址，同一地址直接复用。
+
+**安全边界**：推送凭据只放在同步端（方案 A 在 Actions 的单个步骤里，方案 B 在海外节点上）。国内边缘节点只有匿名拉取权限和一个只能访问 `/api/sync/*` 的令牌。同步内容设为公开后任何人都能下载，请只同步许可证允许再分发的内容；受限（gated）HF 模型默认拒绝同步，除非给同步节点配置了已获授权的 `SYNC_HF_TOKEN`。
+
+## 内网部署：代理、私有镜像仓库与连通性自检
+
+客户内网往往访问不了 GitHub、Hugging Face，甚至完全不能出网。dlmodel 的 edge 端本来就不需要直接访问这些源站，它只要能连上**镜像仓库**，以及（可选的）**同步后端**或**代理**。下表按网络条件给出做法：
+
+| 客户网络 | 做法 |
+|---|---|
+| 能上国内公网，海外源站不通 | 默认的国内镜像即可；缺少的内容用方案 B 同步节点补，或在设置页配置代理 |
+| 只能经 HTTP 代理出网 | 在 **设置 → 网络与代理** 填代理地址，保存即生效；没有同步节点也能直接从源站下载 |
+| 只能访问内网 / DMZ | 把 `SWR_MIRROR` 指向客户内网的 Harbor（或 SWR 企业版、registry:2），在 DMZ 把内容同步进去 |
+| 完全物理隔离 | 需要离线导入（规划中） |
+
+**代理**（设置 → 网络与代理）：
+- 只支持 HTTP 代理，可带 `用户名:密码@`。Clash、V2Ray、Squid 都提供 HTTP 端口。
+- 代理范围有两种：「全部外网请求」，适合只能经代理出网的环境；「仅海外源站」，国内镜像、魔搭、HF 镜像仍然直连，速度更快。
+- 本服务的 aria2、Ollama、vLLM 和内网镜像仓库始终直连。aria2 的下载也会走代理（按每个任务下发）。
+- 两类拉取由其他进程执行，不经过这个设置：容器镜像（Docker 守护进程）和 Ollama 官方源（Ollama 服务）。它们需要各自配置代理：在 `.env` 写 `HTTPS_PROXY`，compose 会透传给 Ollama 容器；Docker 守护进程用 systemd 或 `daemon.json` 配置。
+- 也可以只在 `.env` 里设置 `HTTPS_PROXY` / `NO_PROXY`。设置页的值优先，清除后回到环境变量里的值。
+
+**私有镜像仓库**：
+- `SWR_MIRROR=harbor.corp/mirror`；纯 HTTP 仓库写成 `http://harbor.corp:8080/mirror`。
+- 账号：`SWR_MIRROR_USERNAME` / `SWR_MIRROR_PASSWORD`（建议用只读的 robot 账号）。
+- 自签名证书：`SWR_MIRROR_CA_FILE`，把证书放进 `HOST_DATA_DIR` 后填 `/data/xxx.crt`。设置后，镜像仓库的下载改用内置 HTTP 下载器，因为 aria2 容器看不到这个证书。
+- 容器镜像由 Docker 守护进程拉取：账号会随每次拉取附带（不写入守护进程）；HTTP 仓库要加进 `insecure-registries`，自签名证书要放到 `/etc/docker/certs.d/<仓库>/ca.crt`。
+- 产物格式与 docker-registry-mirrors 完全一致，所以可以用方案 B 节点或任意 OCI 复制工具（skopeo、regctl、Harbor 复制规则）把公网镜像同步进内网仓库。
+
+**连通性自检**（设置 → 网络与代理 → 检测网络连通性）：
+- 逐项检测镜像仓库（含账号验证）、同步后端、魔搭、HF 镜像、HF 官方、Ollama 官方、GitHub，以及本机的 aria2、Ollama、Docker。
+- 失败原因用中文说明（域名解析失败、被防火墙拦截、代理拒绝、证书问题、账号错误），并给出建议。
+- 列出当前配置下防火墙需要放行的域名，可一键复制。
+- 代理框里填了新地址但还没保存时，会先用它检测，不会保存。
 
 ## 部署与镜像
 

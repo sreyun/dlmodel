@@ -158,6 +158,20 @@ FastAPI ルート ── /api/downloads* /api/settings /api/models /api/services
 - **提供情報**：Base URL・モデル名・API キーに加え、curl / Python のサンプルを表示します。オンラインテスト、ログ表示、失敗原因のヒントも備えています。
 - **セキュリティ**：Docker ソケットは root 相当の権限です。強い `ADMIN_PASSWORD` を設定し、信頼できるネットワークでのみ有効にしてください。
 
+## 地域間同期（方式 A + B）
+
+dlmodel は docker-registry-mirrors の全種類（HF モデル・Ollama モデル・コンテナイメージ・GitHub Release ファイル）に対応します。国内ソースがすべて使えない場合は、海外の同期側へ自動で同期を依頼し、完了後にミラーからダウンロードします。
+
+- **方式 A**：GitHub Actions を利用します。`SYNC_BACKEND=github`、`SYNC_GITHUB_REPO`、`SYNC_GITHUB_TOKEN`（リポジトリのコラボレーター）を設定します。
+- **方式 B**：自前の海外同期ノードを使います。海外サーバーで `docker compose -f docker-compose.sync.yml up -d` を実行し（`SYNC_REGISTRY`・認証情報・`SYNC_API_TOKEN`）、国内側に `SYNC_BACKEND=node`・`SYNC_NODE_URL`・`SYNC_NODE_TOKEN` を設定します。
+- 生成物は docker-registry-mirrors とバイト単位で互換です。詳細は[中国語版](README.md)をご覧ください。
+
+## 社内ネットワークへの導入（プロキシ・プライベートミラー・接続チェック）
+
+- **プロキシ**：設定 → 「网络与代理」で HTTP プロキシを設定でき、保存するとすぐ反映されます。同期ノードがなくても、オリジンから直接ダウンロードできます。範囲は「全リクエスト」と「海外オリジンのみ」から選べます。
+- **プライベートミラー**：`SWR_MIRROR` に社内の Harbor などを指定します。認証は `SWR_MIRROR_USERNAME` / `SWR_MIRROR_PASSWORD`、自己署名証明書は `SWR_MIRROR_CA_FILE`、HTTP のレジストリは `http://` プレフィックスで指定します。
+- **接続チェック**：ミラー、同期バックエンド、各オリジン、ローカルサービスへの到達性を一括で確認し、失敗の理由と許可すべきドメインを表示します。詳細は[中国語版](README.md)をご覧ください。
+
 ## デプロイとイメージ
 
 - **本番**：`docker compose up -d` —— 既定イメージ `swr.cn-east-3.myhuaweicloud.com/sreyun/dlmodel:latest`（aria2 イメージも SWR 加速）。`pull_policy: missing`（ローカルにあれば再取得しない）。アップグレードは `docker compose pull && docker compose up -d`。バージョン固定 / ロールバックは `.env` に `DLMODEL_IMAGE=…:vX.Y.Z`

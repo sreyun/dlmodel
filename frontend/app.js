@@ -7,13 +7,14 @@ const USERNAME_KEY = "dlmodel_username"; // prefill only; never the password
   const gfonts = document.getElementById("gfonts");
   if (gfonts) gfonts.media = "all";
 })();
-const ROUTES = ["download", "tasks", "library", "deploy", "services", "settings"];
+const ROUTES = ["download", "tasks", "library", "deploy", "sync", "services", "settings"];
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const PAGE_TITLE = {
   download: "下载模型",
   tasks: "下载任务",
   library: "模型库",
   deploy: "模型部署",
+  sync: "跨区域同步",
   services: "引擎状态",
   settings: "设置",
 };
@@ -28,6 +29,7 @@ const STATUS_LABEL = {
 };
 
 let pollTimer = null;
+let demoInfo = null; // {demo, username, password} from /api/demo (public)
 let tasksInFlight = false;
 let tasksRefreshGen = null;
 let routeGen = 0;
@@ -326,16 +328,29 @@ function sourceLabel(source) {
       modelscope: "ModelScope 魔搭",
       huggingface: "Hugging Face",
       ollama: "Ollama",
+      mirror: "国内镜像",
+      origin: "源站",
     }[source] || source
   );
 }
 
 function targetLabel(target) {
-  return ({ vllm: "vLLM", ollama: "Ollama" })[target] || target;
+  return ({ vllm: "vLLM", ollama: "Ollama", image: "容器镜像", file: "Release 文件" })[target] || target;
 }
 
 function destHint(name, source, target) {
   const model = (name || "").trim();
+  if (target === "image") {
+    return model ? `本机 Docker · ${model}（下载后以原名打标签）` : "下载后导入本机 Docker，并保留原镜像名";
+  }
+  if (target === "file") {
+    const m = model.replace(/^http:\/\//, "https://").replace(/^github\.com\//, "https://github.com/")
+      .match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\/download\/([^/]+)\/([^/?#]+)/);
+    if (!model) return "输入 GitHub Release 附件地址后可预览保存路径";
+    return m
+      ? `files/github.com/${m[1].toLowerCase()}/${m[2].toLowerCase()}/…/${decodeURIComponent(m[4])}`
+      : "需要 GitHub Release 附件地址（…/releases/download/<标签>/<文件名>）";
+  }
   if (!model) return "输入模型名称后可预览保存路径";
   if (target === "ollama") return `Ollama 模型库 · ${model}`;
   // Same rule as the backend: a bare name is stored under the "library" org.
@@ -440,6 +455,14 @@ function showLogin(message, prefillUser) {
         <section class="login-form-pane">
           <h2>管理员登录</h2>
           <p class="lead">使用管理员账号登录（在 <span class="mono">.env</span> 中配置）。</p>
+          ${
+            demoInfo && demoInfo.demo
+              ? `<div class="demo-card">
+                  <div><strong>在线演示</strong><span>数据为模拟，下载与部署均为仿真，可放心随意操作。</span></div>
+                  <button type="button" class="primary" id="demo-enter">一键进入演示</button>
+                </div>`
+              : ""
+          }
           ${flash("error", message)}
           <form id="login-form">
             <label class="field">
@@ -474,6 +497,14 @@ function showLogin(message, prefillUser) {
   }
   const form = $("login-form");
   if (!form) return;
+  const demoBtn = $("demo-enter");
+  if (demoBtn && demoInfo) {
+    demoBtn.addEventListener("click", () => {
+      $("login-username").value = demoInfo.username || "";
+      $("login-password").value = demoInfo.password || "";
+      form.requestSubmit();
+    });
+  }
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const user = $("login-username");
@@ -518,6 +549,52 @@ async function verifySession() {
   }
 }
 
+const DL_TYPES = {
+  vllm: {
+    label: "HF 模型",
+    desc: "用于 vLLM 部署（Hugging Face / 魔搭）",
+    field: "模型名称",
+    placeholder: "例如 Qwen/Qwen3-8B、deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+    sources: [
+      ["auto", "自动", "国内镜像 → 魔搭 → HF 镜像，都没有时海外中转"],
+      ["modelscope", "ModelScope", "魔搭社区直连"],
+      ["huggingface", "Hugging Face", "经 HF 镜像下载"],
+    ],
+  },
+  ollama: {
+    label: "Ollama 模型",
+    desc: "用于 Ollama 本地运行",
+    field: "模型名称",
+    placeholder: "例如 qwen3:8b、llama3.2:3b",
+    sources: [
+      ["auto", "自动", "国内镜像优先，再 Ollama 官方库"],
+      ["ollama", "Ollama 官方库", "直接从 Ollama 拉取"],
+    ],
+  },
+  image: {
+    label: "容器镜像",
+    desc: "Docker / OCI 镜像，导入本机 Docker",
+    field: "镜像名称",
+    placeholder: "例如 nginx:1.27、vllm/vllm-openai:v0.11.2、ghcr.io/org/app:v1",
+    sources: [
+      ["auto", "自动", "国内镜像 → 海外中转 → 源站"],
+      ["mirror", "仅国内镜像", "只用已同步的镜像"],
+      ["origin", "仅源站", "直接从镜像源站拉取"],
+    ],
+  },
+  file: {
+    label: "Release 文件",
+    desc: "GitHub Release 附件",
+    field: "附件地址",
+    placeholder: "https://github.com/<用户>/<仓库>/releases/download/<标签>/<文件名>",
+    sources: [
+      ["auto", "自动", "国内镜像 → 海外中转 → GitHub"],
+      ["mirror", "仅国内镜像", "只用已同步的文件"],
+      ["origin", "仅源站", "直接从 GitHub 下载"],
+    ],
+  },
+};
+
 function renderDownload(gen) {
   // Declared first: updateHint() reads it and runs during initial render.
   let submitting = false;
@@ -527,45 +604,44 @@ function renderDownload(gen) {
     root,
     `
     ${pageHead(
-      "下载模型",
-      "输入模型名，点开始下载。不确定选哪个源就用「自动」。",
+      "下载",
+      "模型、容器镜像与 Release 文件：输入名称点开始下载。不确定选哪个来源就用「自动」。",
       btnLink("#/tasks", "查看任务"),
     )}
     <div id="dl-msg" aria-live="polite"></div>
     <div class="panel">
       <form id="dl-form">
         <div class="form-grid">
+          <div class="full">
+            <fieldset class="choice-set">
+              <legend>下载什么</legend>
+              <div class="choice-grid" id="target-choices">
+                ${Object.entries(DL_TYPES)
+                  .map(
+                    ([value, t], i) =>
+                      `<label class="choice"><input type="radio" name="target" value="${value}"${i === 0 ? " checked" : ""}><strong>${esc(t.label)}</strong><span>${esc(t.desc)}</span></label>`,
+                  )
+                  .join("")}
+              </div>
+            </fieldset>
+          </div>
           <label class="field full">
-            <span>模型名称</span>
-            <input id="name" required aria-describedby="dest-hint" placeholder="例如 Qwen/Qwen2.5-7B-Instruct 或 llama3.2">
+            <span id="name-label">模型名称</span>
+            <input id="name" required maxlength="512" aria-describedby="dest-hint" placeholder="${esc(DL_TYPES.vllm.placeholder)}">
           </label>
           <div class="full">
             <fieldset class="choice-set">
-              <legend>下载源</legend>
-              <div class="choice-grid" id="source-choices">
-                <label class="choice"><input type="radio" name="source" value="auto" checked><strong>自动</strong><span>国内镜像优先，再魔搭 / HF 镜像</span></label>
-                <label class="choice"><input type="radio" name="source" value="modelscope"><strong>ModelScope</strong><span>魔搭社区直连</span></label>
-                <label class="choice"><input type="radio" name="source" value="huggingface"><strong>Hugging Face</strong><span>经 HF 镜像下载</span></label>
-                <label class="choice"><input type="radio" name="source" value="ollama"><strong>Ollama</strong><span>Ollama 官方库</span></label>
-              </div>
-            </fieldset>
-          </div>
-          <div class="full">
-            <fieldset class="choice-set">
-              <legend>目标用途</legend>
-              <div class="choice-grid" id="target-choices">
-                <label class="choice"><input type="radio" name="target" value="vllm" checked><strong>vLLM</strong><span>用于 GPU 部署为 API</span></label>
-                <label class="choice"><input type="radio" name="target" value="ollama"><strong>Ollama</strong><span>用于 Ollama 本地运行</span></label>
-              </div>
+              <legend>来源</legend>
+              <div class="choice-grid" id="source-choices"></div>
             </fieldset>
             <div id="pair-warn" class="pair-warn" hidden></div>
           </div>
-          <label class="field">
+          <label class="field" id="revision-field">
             <span>版本 / Revision（可选）</span>
             <input id="revision" placeholder="main">
           </label>
           <div class="field">
-            <span class="muted" style="display:block;margin-bottom:6px;font-size:.84rem;font-weight:560;">保存路径预览</span>
+            <span class="muted" id="dest-label" style="display:block;margin-bottom:6px;font-size:.84rem;font-weight:560;">保存路径预览</span>
             <div class="path-preview" id="dest-hint">${esc(destHint("", "auto", "vllm"))}</div>
           </div>
         </div>
@@ -580,6 +656,23 @@ function renderDownload(gen) {
   const selected = (name) => {
     const el = document.querySelector(`input[name="${name}"]:checked`);
     return el ? el.value : name === "source" ? "auto" : "vllm";
+  };
+
+  // Sources depend on the type: only valid combinations can be picked at all.
+  const renderSources = (target, keep) => {
+    const box = $("source-choices");
+    const type = DL_TYPES[target] || DL_TYPES.vllm;
+    const valid = type.sources.some(([v]) => v === keep);
+    box.innerHTML = type.sources
+      .map(
+        ([value, label, desc]) =>
+          `<label class="choice"><input type="radio" name="source" value="${value}"${(valid ? value === keep : value === "auto") ? " checked" : ""}><strong>${esc(label)}</strong><span>${esc(desc)}</span></label>`,
+      )
+      .join("");
+    $("name-label").textContent = type.field;
+    $("name").placeholder = type.placeholder;
+    $("revision-field").hidden = target !== "vllm";
+    $("dest-label").textContent = target === "image" ? "导入位置" : "保存路径预览";
   };
 
   const readDraft = () => {
@@ -608,16 +701,11 @@ function renderDownload(gen) {
     const revisionEl = $("revision");
     if (nameEl && draft.name != null) nameEl.value = String(draft.name);
     if (revisionEl && draft.revision != null) revisionEl.value = String(draft.revision);
-    const allowedSource = new Set(["auto", "modelscope", "huggingface", "ollama"]);
-    const allowedTarget = new Set(["vllm", "ollama"]);
-    if (allowedSource.has(draft.source)) {
-      const src = document.querySelector(`input[name="source"][value="${draft.source}"]`);
-      if (src) src.checked = true;
-    }
-    if (allowedTarget.has(draft.target)) {
+    if (Object.hasOwn(DL_TYPES, draft.target)) {
       const tgt = document.querySelector(`input[name="target"][value="${draft.target}"]`);
       if (tgt) tgt.checked = true;
     }
+    renderSources(selected("target"), String(draft.source || "auto"));
   };
 
   const updateHint = () => {
@@ -645,7 +733,12 @@ function renderDownload(gen) {
     writeDraft();
   };
 
+  renderSources("vllm", "auto");
   applyDraft(readDraft());
+  $("target-choices").addEventListener("change", () => {
+    renderSources(selected("target"), selected("source"));
+    updateHint();
+  });
 
   ["name", "source-choices", "target-choices", "revision"].forEach((id) => {
     const el = $(id);
@@ -660,6 +753,7 @@ function renderDownload(gen) {
       const form = $("dl-form");
       if (form) form.reset();
       localStorage.removeItem(DOWNLOAD_DRAFT_KEY);
+      renderSources("vllm", "auto");
       updateHint();
     });
   }
@@ -679,7 +773,7 @@ function renderDownload(gen) {
       source: selected("source"),
       target: selected("target"),
     };
-    const revision = revisionEl ? revisionEl.value.trim() : "";
+    const revision = revisionEl && body.target === "vllm" ? revisionEl.value.trim() : "";
     if (revision) body.revision = revision;
     submitting = true;
     setBusy(submit, true, "提交中…");
@@ -735,7 +829,7 @@ function taskParts(task) {
   const canPause = task.status === "queued" || task.status === "running";
   const canResume = task.status === "paused";
   const canDelete = TERMINAL.has(task.status) || task.status === "paused";
-  const canDeploy = task.status === "completed";
+  const canDeploy = task.status === "completed" && (task.target === "vllm" || task.target === "ollama");
   const pct = progressPct(task);
   const showSpeed = task.status === "running" || task.status === "queued";
   const eta = showSpeed
@@ -818,7 +912,8 @@ function taskParts(task) {
       </div>
       <div class="progress-track"><div class="${fillClass}" style="${fillStyle}"></div></div>
     </div>
-    ${showMsg ? `<div class="task-message ${task.status === "failed" ? "error" : ""}">${esc(msg)}</div>` : ""}`;
+    ${showMsg ? `<div class="task-message ${task.status === "failed" ? "error" : ""}">${esc(msg)}</div>` : ""}
+    ${task.status === "completed" && task.target === "file" && task.dest_path ? `<div class="model-path">保存于 ${esc(task.dest_path)}</div>` : ""}`;
   return { cls, head, body };
 }
 
@@ -1535,7 +1630,7 @@ function renderSettings(gen) {
   setHtml(
     root,
     `
-    ${pageHead("设置", "下载源、并发、引擎地址和消息推送。")}
+    ${pageHead("设置", "下载源、网络代理、并发、引擎地址和消息推送。")}
     <div id="set-msg" aria-live="polite"></div>
     <form id="set-form" class="settings-sections">
       <p id="set-loading" class="panel muted">正在加载当前配置…</p>
@@ -1558,6 +1653,32 @@ function renderSettings(gen) {
             <label class="checkbox-row" data-clear-row hidden><input type="checkbox" id="clear_modelscope_api_token"> 清除已保存的 ModelScope Token</label>
           </div>
         </div>
+      </section>
+      <section class="panel section-card" id="net-section">
+        <h3>网络与代理</h3>
+        <p class="lead">客户内网访问不了 GitHub、Hugging Face 时：配置一个 HTTP 代理，没有海外同步节点也能直接从源站下载。保存后立即生效。</p>
+        <div class="form-grid">
+          <div class="field full">
+            <label class="field-name" for="proxy_url">HTTP 代理地址</label>
+            <input id="proxy_url" autocomplete="off" spellcheck="false" placeholder="例如 http://10.0.0.8:3128（可带 用户名:密码@）">
+            <span id="proxy_preview" class="secret-preview" hidden></span>
+            <span id="proxy_hint" class="hint"></span>
+            <label class="checkbox-row" id="proxy_clear_row" hidden><input type="checkbox" id="clear_proxy_url"> 清除已保存的代理</label>
+          </div>
+          <label class="field"><span>哪些请求走代理</span>
+            <select id="proxy_scope">
+              <option value="all">全部外网请求（内网只能经代理出网）</option>
+              <option value="overseas">仅海外源站（国内镜像、魔搭、HF 镜像直连）</option>
+            </select>
+          </label>
+          <label class="field"><span>不走代理的地址（逗号分隔）</span><input id="proxy_no_proxy" autocomplete="off" spellcheck="false" placeholder="例如 harbor.corp,10.0.0.0/8"></label>
+        </div>
+        <p class="hint">本服务的 aria2、Ollama、vLLM 和内网镜像仓库始终直连。容器镜像和 Ollama 官方源分别由 Docker 守护进程、Ollama 服务拉取，需要在它们上面单独配置代理（自检会提示）。</p>
+        <div class="actions notify-test-actions">
+          <button type="button" id="net-check" class="btn">检测网络连通性</button>
+          <span class="hint" id="net-check-hint">代理框里有新地址时，先用它检测、不保存。</span>
+        </div>
+        <div id="net-report" aria-live="polite"></div>
       </section>
       <section class="panel section-card">
         <h3>下载加速</h3>
@@ -1687,6 +1808,38 @@ function renderSettings(gen) {
     });
   };
 
+  const applyProxyState = (data) => {
+    const input = $("proxy_url");
+    const preview = $("proxy_preview");
+    const hint = $("proxy_hint");
+    const clearRow = $("proxy_clear_row");
+    const scope = $("proxy_scope");
+    const noProxy = $("proxy_no_proxy");
+    if (scope && data.proxy_scope) scope.value = data.proxy_scope;
+    if (noProxy) noProxy.value = data.proxy_no_proxy || "";
+    if (input) {
+      input.value = "";
+      input.placeholder = data.proxy_set
+        ? "已保存，留空保持不变"
+        : "例如 http://10.0.0.8:3128（可带 用户名:密码@）";
+    }
+    if (preview) {
+      preview.hidden = !data.proxy_set;
+      preview.textContent = data.proxy_set ? `当前：${data.proxy_preview}` : "";
+    }
+    if (clearRow) clearRow.hidden = !data.proxy_set;
+    const clear = $("clear_proxy_url");
+    if (clear) clear.checked = false;
+    if (hint) {
+      hint.textContent =
+        data.proxy_source === "env"
+          ? `未在此配置，正在使用部署环境变量里的代理：${data.proxy_effective}`
+          : data.proxy_set
+            ? ""
+            : "未配置代理：所有请求直连。";
+    }
+  };
+
   const markDirty = () => {
     settingsDirty = true;
   };
@@ -1713,6 +1866,7 @@ function renderSettings(gen) {
         applySecretState("hf_token", data.hf_token_set, "Token");
         applySecretState("modelscope_api_token", data.modelscope_api_token_set, "Token");
         applyWebhookHints(data);
+        applyProxyState(data);
         const loading = $("set-loading");
         if (loading) loading.remove();
         const fieldset = $("set-fields");
@@ -1735,6 +1889,45 @@ function renderSettings(gen) {
   };
 
   hydrate();
+
+  const netBtn = $("net-check");
+  if (netBtn) {
+    netBtn.addEventListener("click", async () => {
+      if (!stillOn("settings", gen)) return;
+      const payload = {};
+      const typed = ($("proxy_url")?.value || "").trim();
+      if (typed) {
+        payload.proxy_url = typed;
+        payload.proxy_scope = $("proxy_scope")?.value || "all";
+        payload.proxy_no_proxy = $("proxy_no_proxy")?.value || "";
+      } else if ($("clear_proxy_url")?.checked) {
+        payload.proxy_url = "";
+      }
+      setBusy(netBtn, true, "检测中…");
+      const box = $("net-report");
+      if (box) box.innerHTML = `<p class="muted">正在逐项检测（每项最多约 8 秒）…</p>`;
+      await guarded(
+        async () => {
+          const report = await apiJson("/api/settings/network-check", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          if (!stillOn("settings", gen)) return;
+          if (box) box.innerHTML = netReportHtml(report);
+          box?.querySelectorAll("[data-copy-allow]").forEach((btn) =>
+            btn.addEventListener("click", async () => {
+              const hosts = (report.allowlist || []).map((item) => item.host).join("\n");
+              const ok = await copyText(hosts);
+              btn.textContent = ok ? "已复制" : "复制失败";
+            }),
+          );
+        },
+        { gen, page: "settings", flashId: "set-msg" },
+      );
+      if (stillOn("settings", gen)) setBusy(netBtn, false);
+      if (box && box.textContent.includes("正在逐项检测")) box.innerHTML = "";
+    });
+  }
 
   const testBtn = $("notify-test-all");
   if (testBtn) {
@@ -1838,6 +2031,13 @@ function renderSettings(gen) {
       if (clearEl && clearEl.checked) body[clearId] = true;
     });
 
+    const proxyEl = $("proxy_url");
+    const proxyValue = proxyEl ? proxyEl.value.trim() : "";
+    if (proxyValue) body.proxy_url = proxyValue;
+    if ($("clear_proxy_url")?.checked) body.clear_proxy_url = true;
+    if ($("proxy_scope")) body.proxy_scope = $("proxy_scope").value;
+    if ($("proxy_no_proxy")) body.proxy_no_proxy = $("proxy_no_proxy").value;
+
     const saveBtn = $("set-save");
     setBusy(saveBtn, true, "保存中…");
     await guarded(
@@ -1860,6 +2060,7 @@ function renderSettings(gen) {
         applySecretState("hf_token", saved.hf_token_set, "Token");
         applySecretState("modelscope_api_token", saved.modelscope_api_token_set, "Token");
         applyWebhookHints(saved);
+        applyProxyState(saved);
         boolFields.forEach((key) => {
           const el = $(key);
           if (el && saved[key] != null) el.checked = Boolean(saved[key]);
@@ -1875,6 +2076,73 @@ function renderSettings(gen) {
     );
     if (stillOn("settings", gen)) setBusy(saveBtn, false);
   });
+}
+
+const NET_STATUS = {
+  ok: { label: "正常", chip: "ok" },
+  warn: { label: "注意", chip: "status-paused" },
+  fail: { label: "不通", chip: "status-failed" },
+  skip: { label: "跳过", chip: "status-cancelled" },
+};
+const NET_VIA = { proxy: "经代理", direct: "直连", local: "本机" };
+
+function netReportHtml(report) {
+  const checks = report.checks || [];
+  const groups = [];
+  checks.forEach((c) => {
+    let group = groups.find((g) => g.name === c.group);
+    if (!group) groups.push((group = { name: c.group, rows: [] }));
+    group.rows.push(c);
+  });
+  const s = report.summary || {};
+  const proxy = report.proxy || {};
+  const proxyLine = proxy.url
+    ? `检测使用的代理：<code>${esc(proxy.url)}</code>${proxy.source === "test" ? "（未保存，仅本次检测）" : ""}`
+    : "检测方式：全部直连（未配置代理）";
+  const rows = groups
+    .map(
+      (g) => `
+      <tr class="net-group"><th colspan="4">${esc(g.name)}</th></tr>
+      ${g.rows
+        .map((c) => {
+          const st = NET_STATUS[c.status] || NET_STATUS.skip;
+          const meta = [
+            c.status !== "skip" ? NET_VIA[c.via] || "" : "",
+            c.latency_ms != null ? `${c.latency_ms} ms` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          const hints = (c.hints || []).map((h) => `<li>${esc(h)}</li>`).join("");
+          return `<tr>
+            <td><span class="chip ${st.chip}">${st.label}</span></td>
+            <td><strong>${esc(c.name)}</strong>${c.target ? `<div class="hint mono">${esc(c.target)}</div>` : ""}</td>
+            <td>${esc(c.detail || "")}${hints ? `<ul class="net-hints">${hints}</ul>` : ""}</td>
+            <td class="hint nowrap">${esc(meta)}</td>
+          </tr>`;
+        })
+        .join("")}`,
+    )
+    .join("");
+  const advice = (report.advice || []).map((a) => `<li>${esc(a)}</li>`).join("");
+  const allow = (report.allowlist || [])
+    .map(
+      (a) => `<tr><td class="mono">${esc(a.host)}</td><td>${esc(a.why)}</td><td>${
+        a.required ? '<span class="chip status-running">必需</span>' : '<span class="hint">按需</span>'
+      }</td></tr>`,
+    )
+    .join("");
+  return `
+    <div class="net-report">
+      <p class="hint">${proxyLine} · 正常 ${s.ok || 0} · 注意 ${s.warn || 0} · 不通 ${s.fail || 0} · 跳过 ${s.skip || 0}</p>
+      ${advice ? `<ul class="net-advice">${advice}</ul>` : ""}
+      <table class="net-table"><tbody>${rows}</tbody></table>
+      ${
+        allow
+          ? `<div class="net-allow-head"><h4>防火墙需放行的域名</h4><button type="button" class="btn" data-copy-allow>复制域名列表</button></div>
+             <table class="net-table"><tbody>${allow}</tbody></table>`
+          : ""
+      }
+    </div>`;
 }
 
 // ---- 模型部署 ---------------------------------------------------------------
@@ -2456,11 +2724,206 @@ function renderDeploy(gen) {
   })();
 }
 
+// ---- 跨区域同步 ---------------------------------------------------------------
+
+const SYNC_KINDS = {
+  image: { label: "容器镜像", placeholder: "例如 nginx:1.27、ghcr.io/org/app:v1", target: "image" },
+  ollama: { label: "Ollama 模型", placeholder: "例如 qwen3:8b", target: "ollama" },
+  hf: { label: "HF 模型", placeholder: "例如 Qwen/Qwen3-8B（可加 @分支 或 @提交）", target: "vllm" },
+  file: {
+    label: "Release 文件",
+    placeholder: "https://github.com/<用户>/<仓库>/releases/download/<标签>/<文件名>",
+    target: "file",
+  },
+};
+const SYNC_STATUS = {
+  queued: { label: "排队中", chip: "status-queued", bar: "status-queued" },
+  running: { label: "同步中", chip: "status-running", bar: "status-running" },
+  succeeded: { label: "已同步", chip: "ok", bar: "status-completed" },
+  failed: { label: "失败", chip: "status-failed", bar: "status-failed" },
+  cancelled: { label: "已取消", chip: "status-cancelled", bar: "status-cancelled" },
+};
+const SYNC_BACKEND_LABEL = {
+  github: "方案 A · GitHub Actions",
+  node: "方案 B · 同步节点",
+  local: "本机执行",
+  mirror: "国内镜像已有",
+  off: "未配置",
+};
+
+function syncCapsHtml(caps) {
+  if (!caps) return "";
+  if (caps.role === "sync") {
+    return `<div class="flash ${caps.ready ? "ok" : "info"}"><strong>本机是海外同步节点。</strong>从源站拉取后推送到 <code>${esc(caps.destination || "（未配置）")}</code>${caps.make_public ? "，并设为公开" : ""}。${caps.ready ? "" : ` ${esc(caps.detail)}`}</div>`;
+  }
+  if (!caps.ready) {
+    return `<div class="flash info"><strong>同步后端未启用：</strong>${esc(caps.detail)}。在 <code>.env</code> 设置 <code>SYNC_BACKEND=github</code>（方案 A，复用 GitHub Actions）或 <code>SYNC_BACKEND=node</code>（方案 B，自建海外同步节点），详见 README「跨区域同步」。</div>`;
+  }
+  const where = caps.backend === "github" ? caps.github_repo : caps.node_url;
+  return `<div class="flash ok"><strong>${esc(SYNC_BACKEND_LABEL[caps.backend] || caps.backend)}</strong>（${esc(where || "")}）。国内镜像：<code>${esc(caps.mirror || "未配置")}</code>。${caps.auto ? "下载时国内源都不可用会自动申请同步。" : "自动申请已关闭（SYNC_AUTO=0），可在此手动申请。"}</div>`;
+}
+
+function syncCard(job) {
+  const st = SYNC_STATUS[job.status] || { label: job.status, chip: "", bar: "" };
+  const kind = SYNC_KINDS[job.kind] || { label: job.kind };
+  const active = job.status === "queued" || job.status === "running";
+  const total = Number(job.total_bytes) || 0;
+  const done = Number(job.progress_bytes) || 0;
+  const pct = total ? Math.min(100, Math.floor((done * 100) / total)) : null;
+  const link = job.remote_url
+    ? `<a href="${esc(job.remote_url)}" target="_blank" rel="noopener noreferrer">${job.backend === "github" ? "在 GitHub 查看" : "在同步节点查看"}</a>`
+    : "";
+  return `<article class="task-card ${st.bar}" data-sync="${esc(job.id)}">
+    <div class="task-top">
+      <div class="task-main">
+        <div class="task-title-row">
+          <div class="task-title">${esc(job.ref)}</div>
+          <span class="chip ${esc(st.chip)}">${esc(st.label)}</span>
+        </div>
+        <div class="task-meta">
+          <span class="chip">${esc(kind.label)}</span>
+          <span class="chip">${esc(SYNC_BACKEND_LABEL[job.backend] || job.backend)}</span>
+          ${job.origin && job.origin.startsWith("task:") ? `<span class="chip muted-chip">下载任务自动申请</span>` : ""}
+        </div>
+      </div>
+      <div class="task-actions">
+        ${job.status === "succeeded" && SYNC_KINDS[job.kind] ? `<button type="button" class="primary" data-sync-act="download" data-id="${esc(job.id)}">下载</button>` : ""}
+        ${active && job.backend !== "local" ? `<button type="button" data-sync-act="refresh" data-id="${esc(job.id)}">刷新</button>` : ""}
+        ${active ? `<button type="button" data-sync-act="cancel" data-id="${esc(job.id)}">取消</button>` : `<button type="button" class="danger" data-sync-act="delete" data-id="${esc(job.id)}">删除</button>`}
+      </div>
+    </div>
+    ${
+      active
+        ? `<div class="progress-block"><div class="progress-row"><span>${pct != null ? `${pct}% · ${esc(fmtBytes(done))} / ${esc(fmtBytes(total))}` : "等待同步端进度…"}</span></div><div class="progress-track"><div class="progress-fill ${pct == null ? "indeterminate" : ""}" style="${pct != null ? `width:${Math.max(pct, 1)}%` : ""}"></div></div></div>`
+        : ""
+    }
+    ${job.message ? `<div class="task-message ${job.status === "failed" ? "error" : ""}">${esc(job.message)}</div>` : ""}
+    ${job.target || link ? `<div class="model-path">${job.target ? `目标：${esc(job.target)}` : ""}${job.target && link ? " · " : ""}${link}</div>` : ""}
+  </article>`;
+}
+
+function renderSync(gen) {
+  const root = appRoot();
+  if (!root) return;
+  setHtml(
+    root,
+    `
+    ${pageHead(
+      "跨区域同步",
+      "国内镜像缺少的模型、镜像与文件，由海外同步端从源站拉取并推送到镜像仓库，国内随后高速下载。",
+    )}
+    <div id="sync-msg" aria-live="polite"></div>
+    <div id="sync-caps"></div>
+    <section class="panel">
+      <form id="sync-form" class="form-grid">
+        <label class="field"><span>类型</span><select id="sync-kind">${Object.entries(SYNC_KINDS)
+          .map(([v, k]) => `<option value="${v}">${esc(k.label)}</option>`)
+          .join("")}</select></label>
+        <label class="field"><span>名称或地址</span><input id="sync-ref" required maxlength="512" placeholder="${esc(SYNC_KINDS.image.placeholder)}"></label>
+        <div class="actions full"><button type="submit" class="primary" id="sync-submit">申请同步</button><span class="hint">已同步过的内容会直接复用，不会重复传输。</span></div>
+      </form>
+    </section>
+    <div id="sync-list" class="task-list"><div class="empty"><div class="skeleton" style="width:40%;margin:0 auto 10px;"></div>加载中…</div></div>`,
+  );
+  const list = $("sync-list");
+  let refreshing = false;
+
+  const refresh = async () => {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const items = await apiJson("/api/sync/jobs");
+      if (!stillOn("sync", gen)) return;
+      setHtml(
+        list,
+        items.length
+          ? items.map(syncCard).join("")
+          : `<div class="empty"><strong>还没有同步记录</strong>在上方提交，或在下载时由系统自动申请。</div>`,
+      );
+    } catch (err) {
+      const msg = networkMessage(err);
+      if (msg === "unauthorized") return showLogin("登录已过期，请重新登录。");
+      if (stillOn("sync", gen)) showFlash("sync-msg", "error", msg);
+    } finally {
+      refreshing = false;
+    }
+  };
+
+  $("sync-kind").addEventListener("change", () => {
+    $("sync-ref").placeholder = (SYNC_KINDS[$("sync-kind").value] || SYNC_KINDS.image).placeholder;
+  });
+
+  $("sync-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const btn = $("sync-submit");
+    const ref = $("sync-ref").value.trim();
+    if (!ref || btn.disabled) return;
+    setBusy(btn, true, "提交中…");
+    await guarded(
+      async () => {
+        const job = await apiJson("/api/sync/jobs", {
+          method: "POST",
+          body: JSON.stringify({ kind: $("sync-kind").value, ref }),
+        });
+        if (!stillOn("sync", gen)) return;
+        $("sync-ref").value = "";
+        showFlash("sync-msg", "ok", job.status === "succeeded" ? "国内镜像已有，无需同步" : "已提交同步申请");
+        await refresh();
+      },
+      { gen, page: "sync", flashId: "sync-msg" },
+    );
+    if (document.body.contains(btn)) setBusy(btn, false);
+  });
+
+  list.addEventListener("click", async (event) => {
+    const btn = event.target.closest("button[data-sync-act]");
+    if (!btn || btn.disabled || !stillOn("sync", gen)) return;
+    const id = btn.getAttribute("data-id");
+    const act = btn.getAttribute("data-sync-act");
+    if (act === "download") {
+      const job = await apiJson(`/api/sync/jobs/${encodeURIComponent(id)}`);
+      const kind = SYNC_KINDS[job.kind];
+      let name = job.ref;
+      let revision = "";
+      if (job.kind === "hf") [name, revision] = job.ref.split("@");
+      localStorage.setItem(
+        DOWNLOAD_DRAFT_KEY,
+        JSON.stringify({ name, source: "auto", target: kind.target, revision: revision === "main" ? "" : revision }),
+      );
+      location.hash = "#/download";
+      return;
+    }
+    if (act === "delete" && !confirm("删除这条同步记录？不会影响镜像仓库中已同步的内容。")) return;
+    setBusy(btn, true);
+    await guarded(
+      async () => {
+        const path = `/api/sync/jobs/${encodeURIComponent(id)}${act === "delete" ? "" : `/${act}`}`;
+        await apiJson(path, { method: act === "delete" ? "DELETE" : "POST" });
+        if (stillOn("sync", gen)) await refresh();
+      },
+      { gen, page: "sync", flashId: "sync-msg" },
+    );
+    if (document.body.contains(btn)) setBusy(btn, false);
+  });
+
+  (async () => {
+    try {
+      const caps = await apiJson("/api/sync/capabilities");
+      if (stillOn("sync", gen)) setHtml($("sync-caps"), syncCapsHtml(caps));
+    } catch {
+      /* the list request reports errors */
+    }
+    await refresh();
+    if (stillOn("sync", gen)) pollTimer = setInterval(() => refresh(), 3000);
+  })();
+}
+
 const VIEWS = {
   download: renderDownload,
   tasks: renderTasks,
   library: renderLibrary,
   deploy: renderDeploy,
+  sync: renderSync,
   services: renderServices,
   settings: renderSettings,
 };
@@ -2489,6 +2952,8 @@ function route() {
 
 async function showApp() {
   setNavVisible(true);
+  const banner = $("demo-banner");
+  if (banner) banner.hidden = !(demoInfo && demoInfo.demo);
   route();
 }
 
@@ -2529,6 +2994,11 @@ async function boot() {
     if ($("nav") && $("nav").hidden) return;
     route();
   });
+  try {
+    demoInfo = await (await fetch("/api/demo")).json();
+  } catch {
+    demoInfo = null; // older backend or offline: just no demo affordances
+  }
   if (await verifySession()) await showApp();
   else showLogin();
 }

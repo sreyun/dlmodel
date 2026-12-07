@@ -19,15 +19,23 @@ Authentication follows the standard registry token flow (``WWW-Authenticate:
 Bearer realm=…``), so a fork that mirrors into another registry works too.
 Blob requests redirect to short-lived presigned object-storage URLs; a fresh
 token and redirect are taken per file and never cached.
+
+Private / intranet mirrors (a customer's Harbor, SWR enterprise edition, a
+``registry:2`` in the DMZ) are supported too: ``SWR_MIRROR_USERNAME`` /
+``SWR_MIRROR_PASSWORD`` for pull credentials (token or plain Basic auth),
+``SWR_MIRROR_CA_FILE`` for a self-signed certificate, and an ``http://`` prefix
+on ``SWR_MIRROR`` for a plain-HTTP registry.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
 import secrets
+import ssl
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,6 +91,11 @@ class MirrorDisabled(Exception):
 class Mirror:
     registry: str
     namespace: str
+    scheme: str = "https"
+
+    @property
+    def insecure(self) -> bool:
+        return self.scheme == "http"
 
 
 @dataclass(frozen=True)
@@ -95,6 +108,7 @@ class MirrorFile:
 def parse_mirror(raw: str | None) -> Mirror | None:
     """``registry/namespace`` → ``Mirror``; empty or ``off`` disables it."""
     value = (raw or "").strip().lower()
+    scheme = "http" if value.startswith("http://") else "https"
     for prefix in ("https://", "http://"):
         value = value.removeprefix(prefix)
     value = value.strip("/")
@@ -103,11 +117,60 @@ def parse_mirror(raw: str | None) -> Mirror | None:
     match = _MIRROR_RE.match(value)
     if not match or ".." in value:
         raise ValueError(f"SWR_MIRROR 格式应为 <域名>/<命名空间>：{raw}")
-    return Mirror(match["registry"], match["namespace"])
+    if match["registry"].split(":")[0] in ("localhost", "127.0.0.1"):
+        scheme = "http"  # local registry:2 / tests
+    return Mirror(match["registry"], match["namespace"], scheme)
 
 
 def configured_mirror() -> Mirror | None:
     return parse_mirror(get_settings().swr_mirror)
+
+
+def mirror_credentials() -> tuple[str, str] | None:
+    """Pull credentials for a private mirror (None: anonymous, the public SWR case)."""
+    settings = get_settings()
+    if settings.swr_mirror_username and settings.swr_mirror_password:
+        return settings.swr_mirror_username, settings.swr_mirror_password
+    return None
+
+
+def mirror_verify() -> ssl.SSLContext | bool:
+    """TLS verification for the mirror: system roots plus ``SWR_MIRROR_CA_FILE``."""
+    ca_file = (get_settings().swr_mirror_ca_file or "").strip()
+    if not ca_file:
+        return True
+    if not os.path.isfile(ca_file):
+        raise RuntimeError(f"SWR_MIRROR_CA_FILE 指向的证书文件不存在：{ca_file}")
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=ca_file)
+    return context
+
+
+def mirror_needs_python_tls() -> bool:
+    """aria2 runs in its own container and cannot see a custom CA: use HTTP downloads."""
+    return bool((get_settings().swr_mirror_ca_file or "").strip())
+
+
+def open_registry(mirror: Mirror):
+    """A :class:`~app.sync.registry.Registry` for the mirror, with its credentials / TLS."""
+    from app.sync.registry import Registry
+
+    user, password = mirror_credentials() or (None, None)
+    client = httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, verify=mirror_verify())
+    registry = Registry(
+        mirror.registry, username=user, password=password, insecure=mirror.insecure, client=client
+    )
+    registry._owns_client = True  # close the client together with the registry
+    return registry
+
+
+def docker_auth(image: str) -> dict | None:
+    """X-Registry-Auth payload when ``image`` comes from a private mirror."""
+    mirror = configured_mirror()
+    creds = mirror_credentials()
+    if mirror is None or creds is None or not image.startswith(f"{mirror.registry}/"):
+        return None
+    return {"username": creds[0], "password": creds[1], "serveraddress": mirror.registry}
 
 
 def hf_repo_path(mirror: Mirror, name: str) -> str | None:
@@ -134,30 +197,44 @@ def ollama_ref(name: str) -> tuple[str, str] | None:
     return repo, tag
 
 
+def _base(mirror: Mirror) -> str:
+    return f"{mirror.scheme}://{mirror.registry}"
+
+
 def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False)
+    return httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, verify=mirror_verify())
 
 
 async def _token(client: httpx.AsyncClient, mirror: Mirror, repo: str) -> str | None:
-    """Anonymous pull token for ``repo``; None when the registry refuses it.
+    """``Authorization`` value for pulling ``repo`` ("" = none needed); None when refused.
 
     SWR answers 401 for repositories that do not exist (instead of a token that
     later 404s), so a refusal here means "not synced".
     """
-    probe = await client.get(f"https://{mirror.registry}/v2/")
+    creds = mirror_credentials()
+    probe = await client.get(f"{_base(mirror)}/v2/")
     challenge = probe.headers.get("www-authenticate", "")
     if probe.status_code == 200 and not challenge:
         return ""  # open registry: no token needed
+    if challenge.lower().startswith("basic "):
+        if creds is None:
+            raise RuntimeError(
+                "镜像仓库需要账号密码：设置 SWR_MIRROR_USERNAME / SWR_MIRROR_PASSWORD"
+            )
+        return "Basic " + base64.b64encode(f"{creds[0]}:{creds[1]}".encode()).decode()
     if not challenge.lower().startswith("bearer "):
         raise RuntimeError(f"镜像仓库不支持匿名拉取（HTTP {probe.status_code}）")
     params = dict(_CHALLENGE_RE.findall(challenge))
     realm = params.get("realm", "")
-    if not realm.startswith("https://"):
+    # A plain-HTTP intranet registry may run its token service over HTTP too.
+    if not realm.startswith(("https://", "http://") if mirror.insecure else ("https://",)):
         raise RuntimeError("镜像仓库返回了无效的认证地址")
     query = {"scope": f"repository:{repo}:pull"}
     if params.get("service"):
         query["service"] = params["service"]
-    resp = await client.get(f"{realm}?{urlencode(query)}")
+    resp = await client.get(
+        f"{realm}?{urlencode(query)}", auth=httpx.BasicAuth(*creds) if creds else None
+    )
     if resp.status_code in (401, 403, 404):
         return None
     resp.raise_for_status()
@@ -165,11 +242,11 @@ async def _token(client: httpx.AsyncClient, mirror: Mirror, repo: str) -> str | 
     token = body.get("token") or body.get("access_token")
     if not isinstance(token, str) or not token:
         raise RuntimeError("镜像仓库未返回访问令牌")
-    return token
+    return f"Bearer {token}"
 
 
-def _auth(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"} if token else {}
+def _auth(value: str) -> dict[str, str]:
+    return {"Authorization": value} if value else {}
 
 
 async def _manifest(
@@ -180,7 +257,7 @@ async def _manifest(
     if token is None:
         return None
     resp = await client.get(
-        f"https://{mirror.registry}/v2/{repo}/manifests/{ref}",
+        f"{_base(mirror)}/v2/{repo}/manifests/{ref}",
         headers={**_auth(token), "Accept": accept},
     )
     if resp.status_code in (401, 403, 404):
@@ -190,7 +267,7 @@ async def _manifest(
 
 
 def blob_url(mirror: Mirror, repo: str, digest: str) -> str:
-    return f"https://{mirror.registry}/v2/{repo}/blobs/{digest}"
+    return f"{_base(mirror)}/v2/{repo}/blobs/{digest}"
 
 
 def _hf_files(manifest: dict) -> list[MirrorFile]:
@@ -301,7 +378,7 @@ async def _fetch_blob(
     Hugging Face downloader).
     """
     headers, aria2_headers = await _fresh_blob_auth(mirror, repo)
-    if use_aria2 and aria2 is not None:
+    if use_aria2 and aria2 is not None and not mirror_needs_python_tls():
         try:
             await _download_with_aria2(
                 url,
@@ -323,7 +400,13 @@ async def _fetch_blob(
         # The token may have expired during a long aria2 transfer.
         headers, _ = await _fresh_blob_auth(mirror, repo, refresh=True)
     await http_download(
-        url, file_dest, on_progress=on_progress, headers=headers, retries=retries, on_log=on_log
+        url,
+        file_dest,
+        on_progress=on_progress,
+        headers=headers,
+        retries=retries,
+        on_log=on_log,
+        verify=mirror_verify(),
     )
     return use_aria2
 

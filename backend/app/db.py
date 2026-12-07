@@ -109,6 +109,26 @@ async def init_db(db_path: str) -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_jobs (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                ref TEXT NOT NULL,
+                target TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                remote_id TEXT NOT NULL DEFAULT '',
+                remote_url TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                progress_bytes INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER,
+                message TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT 'ui',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         await db.commit()
 
 

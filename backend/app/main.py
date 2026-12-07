@@ -19,6 +19,7 @@ from app.routes.models import router as models_router
 from app.routes.services import router as services_router
 from app.routes.settings import apply_sqlite_overrides
 from app.routes.settings import router as settings_router
+from app.routes.sync import router as sync_router
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _FRONTEND_DIR = Path(os.environ.get("FRONTEND_DIR") or (_REPO_ROOT / "frontend"))
@@ -119,14 +120,34 @@ async def lifespan(app: FastAPI):
     _warn_if_token_goes_to_mirror(settings.hf_endpoint, settings.hf_token)
     db_path = data_dir / "app.db"
     await init_db(str(db_path))
+    from app import demo
+
+    if demo.enabled():
+        from app.demo.seed import reset_demo
+
+        await reset_demo()  # before the queue starts: seeded queued / running rows go live
+        logger.warning("DEMO_MODE：已重置为模拟数据，下载 / 部署 / 推送均为仿真")
     await apply_sqlite_overrides()
     settings = get_settings()
     queue = DownloadQueue(concurrency=settings.download_concurrency)
+    if demo.enabled():
+        from app.demo.deploy import DemoDeploymentManager
+        from app.demo.simulate import run_download
+
+        queue._run_download = run_download  # same signature, no network
+        deployments = DemoDeploymentManager()
+    else:
+        deployments = DeploymentManager()
     app.state.queue = queue
     await queue.start()
-    deployments = DeploymentManager()
     app.state.deployments = deployments
     await deployments.start()
+    from app.sync.jobs import SyncService
+
+    sync = SyncService()
+    app.state.sync = sync
+    queue.sync = sync  # downloads can fetch "via overseas" through it
+    await sync.start()
     logger.info(
         "dlmodel ready data_dir=%s model_root=%s db=%s",
         data_dir,
@@ -138,6 +159,7 @@ async def lifespan(app: FastAPI):
     finally:
         # Deployment containers keep serving (restart: unless-stopped); only the
         # monitor / launch coroutines of this process stop here.
+        await sync.stop()
         await deployments.stop()
         await queue.stop()
         logger.info("dlmodel shutdown complete")
@@ -163,6 +185,7 @@ def create_app() -> FastAPI:
     app.include_router(models_router)
     app.include_router(services_router)
     app.include_router(deployments_router)
+    app.include_router(sync_router)
     app.mount("/", StaticFiles(directory=_FRONTEND_DIR, html=True), name="static")
     return app
 

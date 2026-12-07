@@ -25,6 +25,22 @@ async def health() -> dict:
     return {"ok": True, "service": "dlmodel"}
 
 
+@router.get("/api/demo")
+async def demo_info() -> dict:
+    """Public: lets the login page offer one-click demo access (demo mode only)."""
+    from app import demo
+    from app.config import get_settings
+
+    if not demo.enabled():
+        return {"demo": False}
+    settings = get_settings()
+    return {
+        "demo": True,
+        "username": (settings.admin_username or "admin").strip(),
+        "password": (settings.admin_password or "").strip(),
+    }
+
+
 @router.post("/api/auth/login")
 async def login(body: LoginRequest, request: Request) -> dict:
     """Exchange ADMIN_USERNAME / ADMIN_PASSWORD for a session token."""
@@ -43,6 +59,12 @@ async def login(body: LoginRequest, request: Request) -> dict:
 async def logout(_: None = Depends(require_admin)) -> dict:
     """Server-side logout. Single-admin app: rotating the signing key signs out
     every browser at once (and any stolen session token with them)."""
+    from app import demo
+
+    if demo.enabled():
+        # Shared public demo account: one visitor signing out must not sign
+        # everybody else out. The browser drops its own token.
+        return {"ok": True}
     rotate_session_key()
     return {"ok": True}
 

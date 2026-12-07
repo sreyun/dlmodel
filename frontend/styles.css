@@ -900,6 +900,30 @@ button:disabled {
   min-height: 36px;
 }
 
+/* ---- demo mode ---- */
+.demo-banner {
+  padding: 6px 16px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 0.82rem;
+  text-align: center;
+  border-bottom: 1px solid rgba(154, 91, 0, 0.12);
+}
+.demo-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--accent-tint);
+  border: 1px solid rgba(12, 107, 107, 0.14);
+}
+.demo-card strong { display: block; color: var(--accent); font-size: 0.9rem; }
+.demo-card span { color: var(--ink-soft); font-size: 0.8rem; }
+.demo-card button { flex-shrink: 0; }
+
 /* ---- deployments ---- */
 .dep-detail {
   margin-top: 10px;
@@ -1090,3 +1114,20 @@ tr:last-child > td { border-bottom: 0; }
   /* odd count: the last card spans the row instead of dangling */
   .stats > :last-child:nth-child(odd) { grid-column: 1 / -1; }
 }
+
+/* 网络连通性自检 */
+.net-report { margin-top: 14px; display: grid; gap: 10px; }
+.net-table td, .net-table th { padding: 8px 6px; }
+.net-table tr.net-group > th {
+  padding-top: 14px;
+  font-size: 0.8rem;
+  letter-spacing: 0.04em;
+  border-bottom: 1px solid var(--line);
+}
+.net-table td:first-child { width: 64px; }
+.net-hints, .net-advice { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: 0.84rem; }
+.net-advice { margin: 0; padding: 10px 12px 10px 28px; border-radius: 8px; background: var(--accent-tint); color: var(--ink); }
+.net-allow-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 6px; }
+.net-allow-head h4 { margin: 0; font-size: 0.95rem; }
+.net-table .mono { word-break: break-all; }
+.nowrap { white-space: nowrap; }

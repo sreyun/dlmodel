@@ -2,15 +2,17 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-Source = Literal["auto", "modelscope", "huggingface", "ollama"]
-Target = Literal["vllm", "ollama"]
+# mirror / origin only apply to container images and release files.
+Source = Literal["auto", "modelscope", "huggingface", "ollama", "mirror", "origin"]
+# vllm = HF model, ollama = Ollama model, image = container image, file = GitHub Release file
+Target = Literal["vllm", "ollama", "image", "file"]
 TaskStatus = Literal[
     "queued", "running", "paused", "completed", "failed", "cancelled"
 ]
 
 
 class DownloadCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=256)
+    name: str = Field(min_length=1, max_length=512)
     source: Source = "auto"
     target: Target = "vllm"
     revision: str | None = Field(default=None, max_length=128)

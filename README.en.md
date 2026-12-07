@@ -16,6 +16,8 @@
 
 ## Features
 
+- 🏢 **Intranet-ready** — HTTP proxy on the settings page; private mirror registries such as a customer Harbor (credentials, self-signed CA, plain HTTP); one-click connectivity check with the domains to allow
+- 🌏 **Cross-region sync for every type** — HF models, Ollama models, container images and GitHub Release files from one download page; when every domestic source fails, fetched via an overseas sync side (scheme A: GitHub Actions; scheme B: your own sync node), byte-compatible with docker-registry-mirrors
 - 🚀 **One-click deployment & delivery** — deploy a downloaded model as an OpenAI-compatible API: a vLLM GPU container per model (own API key on every route, auto port, health monitoring, actionable failure hints) or a resident Ollama model; delivery tab with Base URL / key / curl / Python snippets and an in-page chat test
 - 🔄 **Automatic multi-source fallback** — the `auto` source uses the **domestic SWR mirror** first for models synced there (China CDN, per-file SHA-256), then ModelScope, then the HF mirror; within each source it degrades step by step: **aria2 multi-connection → single-stream HTTP resume → native SDK**, connecting to hf-mirror.com / ModelScope directly with no proxy required
 - ⏸️ **Pause / resume / interrupted downloads** — `paused` is a first-class state: a graceful stop of the network stream, not a cancel; the task record, progress, downloaded files, resume checkpoints and logs are kept, and resuming continues from the breakpoint (aria2 `continue` / HTTP `Range` / SDK `.temp` / Ollama server-side cache)
@@ -129,6 +131,15 @@ All configuration is provided via `.env` in the repository root (defaults in par
 | `COMPOSE_FILE` / `COMPOSE_PATH_SEPARATOR` | empty | Enable deployments: `docker-compose.yml:docker-compose.deploy.yml` and `:` |
 | `OLLAMA_IMAGE` / `OLLAMA_BIND` / `OLLAMA_PORT` | `ollama/ollama:latest` / `127.0.0.1` / `11434` | `--profile ollama` image, bind, port (Ollama has no auth: local-only by default) |
 | `VLLM_BIND` / `VLLM_PORT` / `VLLM_RUNTIME` | `127.0.0.1` / `8000` / `nvidia` | `--profile vllm` bind, port and runtime |
+| `SWR_MIRROR_USERNAME` / `SWR_MIRROR_PASSWORD` | empty | Pull credentials of a private mirror (e.g. a Harbor robot account); empty = anonymous (public SWR) |
+| `SWR_MIRROR_CA_FILE` | empty | Self-signed CA of a private mirror (path inside the container, e.g. `/data/harbor-ca.crt`); an `http://` prefix on `SWR_MIRROR` selects plain HTTP |
+| `HTTPS_PROXY` / `NO_PROXY` | empty | Outbound proxy (the settings page can set it too and wins); also passed to the Ollama container |
+| `ROLE` | `edge` | `edge`: domestic node (download / deploy / deliver); `sync`: overseas sync node |
+| `SYNC_BACKEND` / `SYNC_AUTO` / `SYNC_WAIT_HOURS` | `off` / `1` / `6` | Edge sync backend (`github` = scheme A, `node` = scheme B), auto-request, max wait |
+| `SYNC_GITHUB_REPO` / `SYNC_GITHUB_TOKEN` / `SYNC_GITHUB_MODE` | `sreyun/docker-registry-mirrors` / empty / `issue` | Scheme A settings |
+| `SYNC_NODE_URL` / `SYNC_NODE_TOKEN` | empty | Scheme B: sync node URL and its `SYNC_API_TOKEN` |
+| `SYNC_REGISTRY`, `SYNC_REGISTRY_USERNAME`/`PASSWORD` or `SYNC_SWR_AK`/`SK`, `SYNC_SWR_MAKE_PUBLIC`, `SYNC_API_TOKEN`, `SYNC_HF_TOKEN`, `SYNC_*_MAX_GB` | see `.env.example` | Sync node: destination, push credentials, public flag, edge token, gated-model token, size caps |
+| `DEMO_MODE` | `0` | Showcase mode: resets to simulated data on every start (tasks, library, deployments); downloads, deployments and webhooks are simulated with no outbound traffic; the login page offers one-click demo access with `ADMIN_USERNAME` / `ADMIN_PASSWORD` (shown publicly); signing out does not affect other visitors. **Demo only, never production** |
 | `ALLOW_INSECURE_ADMIN` | `0` | Dev / tests only: skip the weak-password startup gate — never on an exposed host |
 | `ARIA2_PUID` / `ARIA2_PGID` | `0` / `0` | aria2 run identity; must match write permissions on the model volume |
 
@@ -167,6 +178,7 @@ Except `GET /api/health` and `POST /api/auth/login`, all endpoints require `Auth
 | `GET /api/downloads/{id}/events` | SSE progress stream (Bearer header only, see [FAQ](#faq--troubleshooting) #4) |
 | `GET` / `PUT /api/settings` | Read / write settings (tokens & webhooks masked on read; PUT only applies non-`None` fields) |
 | `POST /api/settings/notify-test` | Send a test notification |
+| `POST /api/settings/network-check` | Connectivity check (optional `proxy_url` tries an unsaved proxy); results, advice and the domains to allow |
 | `GET /api/models` · `DELETE /api/models/{id}` | Library scan (path / size) and delete (**removes the model directory on disk**; deleting task records never touches files) |
 | `GET /api/services/ollama/health` · `…/models` · `POST …/pull` | Ollama health, local model list, pull (tag override; pull returns 202 with a task `id`, progress via the download task API) |
 | `GET /api/services/vllm/health` · `…/launch-command` | vLLM health, launch-command generation |
@@ -189,6 +201,67 @@ Turn a downloaded model into an **OpenAI-compatible API** from the 部署 (Deplo
 - **Restarts:** a container is not auto-restarted until the model is healthy (a crash fails fast and frees the GPU); then it switches to `restart: unless-stopped` and survives dlmodel restarts. Launches interrupted by a dlmodel restart resume automatically, and state is reconciled with Docker every 10 s without overriding your stop / restart.
 - **Settings:** `DEPLOY_PUBLIC_HOST` (the host shown in snippets), `DEPLOY_BIND` (publish address), `VLLM_IMAGE` (default image) and `DEPLOY_READY_TIMEOUT`. Open deployment ports (from 8001) in your firewall for remote callers. Ollama deployments use Ollama's own port, local-only by default (`OLLAMA_BIND`).
 - **Security:** the Docker socket is root-equivalent. Enable it only with a strong `ADMIN_PASSWORD` on a trusted network. Flags dlmodel owns (`--api-key`, `--port`, `--model`…) are refused in extra args.
+
+## Cross-region sync (schemes A + B): models, images and files
+
+dlmodel now covers every artifact type docker-registry-mirrors handles and lets regions complement each other. The overseas side *can reach* the origins, the domestic side *is close* to users and GPUs, and the mirror registry in between *stores and verifies*.
+
+| Type | Download page | "Auto" source order | Lands at |
+|------|---------------|---------------------|----------|
+| HF model | HF 模型 | mirror → ModelScope → HF mirror → **overseas relay** | `{HOST_MODEL_ROOT}/hf/<org>/<model>` |
+| Ollama model | Ollama 模型 | mirror → Ollama library → **overseas relay** (needs `--profile ollama`) | Ollama store |
+| Container image | 容器镜像 | mirror → **overseas relay** → origin (needs the Docker socket) | local Docker, re-tagged to its original name |
+| Release file | Release 文件 | mirror → **overseas relay** → GitHub | `{HOST_MODEL_ROOT}/files/github.com/<owner>/<repo>/<tag>/<file>` |
+
+**Overseas relay:** when every domestic source fails, dlmodel requests a sync automatically. The task shows the sync progress, and the download continues from the mirror once the artifact appears there. The registry is the source of truth. You can also request syncs on the 同步 (Sync) page; finished ones download in one click.
+
+**Scheme A: GitHub Actions** (no server). On the domestic dlmodel, set `SYNC_BACKEND=github`, `SYNC_GITHUB_REPO` (default `sreyun/docker-registry-mirrors`, or your fork) and `SYNC_GITHUB_TOKEN`.
+- The token must belong to a **collaborator** of that repo (fine-grained, Issues read/write). Otherwise GitHub drops the label and the workflow never runs; dlmodel reports this.
+- `SYNC_GITHUB_MODE=dispatch` uses `workflow_dispatch` instead; that also needs Actions read/write.
+- Actions limits apply: 6 h per run, HF models ≤ 40 GB, files ≤ 2 GiB.
+
+**Scheme B: your own overseas sync node** (no time or disk caps, auditable).
+1. On a server outside mainland China, fill in the "Sync node" block of `.env`: `SYNC_REGISTRY`, push credentials (`SYNC_REGISTRY_USERNAME`/`PASSWORD`, or SWR `SYNC_SWR_AK`/`SK`), optionally `SYNC_SWR_MAKE_PUBLIC=1`, a `SYNC_API_TOKEN` and `ADMIN_PASSWORD`.
+2. Run `docker compose -f docker-compose.sync.yml up -d` and put it behind HTTPS. It binds `127.0.0.1:8090` by default.
+3. On the domestic dlmodel, set `SYNC_BACKEND=node`, `SYNC_NODE_URL` and `SYNC_NODE_TOKEN=<SYNC_API_TOKEN>`. Keep `SWR_MIRROR` pointing at the node's `SYNC_REGISTRY`.
+
+The node implements all docker-registry-mirrors sync types natively, and its output is byte-compatible: the same name rules, with the Go test vectors reused in `tests/test_sync_refs.py`.
+- **Images and Ollama models:** digest-preserving, multi-arch copies, skipped when the target is current.
+- **HF models:** per-file streaming with sha256 checks and resume; `hf-model.v1` manifest tagged with commit and branch.
+- **Release files:** `file.v1` artifacts that record their source URL, reused for the same URL.
+
+**Security:** push credentials live only on the sync side. Edges pull anonymously and hold a token that only reaches `/api/sync/*`. Public synced content can be downloaded by anyone, so only sync what you may redistribute. Gated HF models are refused unless the node has a licensed `SYNC_HF_TOKEN`.
+
+## Intranet deployments: proxy, private mirror, connectivity check
+
+Customer networks often cannot reach GitHub or Hugging Face, or the internet at all. The dlmodel edge never needs those origins directly. It needs the **mirror registry**, plus optionally a **sync backend** or a **proxy**.
+
+| Customer network | What to do |
+|---|---|
+| Domestic internet works, overseas origins do not | The default domestic mirror works; fill gaps with a scheme B sync node or a proxy |
+| Internet only through an HTTP proxy | Set it under **设置 (Settings) → 网络与代理 (Network & proxy)**; it applies on save. Origins then work without a sync node |
+| Only the intranet / DMZ is reachable | Point `SWR_MIRROR` at the customer's Harbor (SWR enterprise, registry:2) and sync content into it from the DMZ |
+| Fully air-gapped | Offline import (planned) |
+
+**Proxy** (Settings → Network & proxy):
+- HTTP proxies only, optionally with `user:password@`.
+- Two scopes: "all external requests", or "overseas origins only", which keeps the mirror, ModelScope and hf-mirror direct.
+- The stack's own aria2, Ollama, vLLM and an intranet mirror always stay direct. aria2 downloads get the proxy per task.
+- Two kinds of pull run in other processes and need their own proxy setting: Docker daemon pulls (container images) and Ollama library pulls. Put `HTTPS_PROXY` in `.env`, which compose passes to the Ollama container; configure the Docker daemon through systemd or `daemon.json`.
+- `HTTPS_PROXY` / `NO_PROXY` in `.env` work too. The settings page wins; clearing it falls back to the environment.
+
+**Private mirror registry:**
+- `SWR_MIRROR=harbor.corp/mirror`, or `http://harbor.corp:8080/mirror` for plain HTTP.
+- Credentials: `SWR_MIRROR_USERNAME` / `SWR_MIRROR_PASSWORD` (a pull-only robot account).
+- Self-signed CA: `SWR_MIRROR_CA_FILE`. Put the file in `HOST_DATA_DIR` and use `/data/xxx.crt`. Mirror downloads then use the built-in HTTP downloader, because the aria2 container cannot see the CA.
+- Docker pulls carry the credentials per pull; they are never stored in the daemon. An HTTP registry needs `insecure-registries`; a self-signed one needs `/etc/docker/certs.d/<registry>/ca.crt`.
+- Artifacts follow the docker-registry-mirrors layout, so a scheme B node or any OCI copy tool (skopeo, regctl, Harbor replication) can fill the intranet registry.
+
+**Connectivity check** (Settings → Network & proxy → 检测网络连通性):
+- Probes the mirror (including credentials), the sync backend, ModelScope, hf-mirror, Hugging Face, the Ollama library and GitHub, plus local aria2, Ollama and Docker.
+- Explains each failure (DNS, firewall, proxy, certificate, credentials) and suggests next steps.
+- Lists the domains a firewall must allow for the current setup, with a copy button.
+- A proxy typed but not yet saved is tried without saving it.
 
 ## Deployment & images
 

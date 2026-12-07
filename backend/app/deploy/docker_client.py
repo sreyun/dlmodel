@@ -8,6 +8,7 @@ fails soft with :class:`DockerUnavailable` when it is not there.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import socket
@@ -108,13 +109,25 @@ class DockerClient:
             raise
 
     async def pull_image(self, image: str) -> AsyncIterator[dict]:
-        """Yield the daemon's progress objects; raises on an ``error`` line."""
+        """Yield the daemon's progress objects; raises on an ``error`` line.
+
+        Images from a private mirror (``SWR_MIRROR_USERNAME``) carry its pull
+        credentials in ``X-Registry-Auth``; the daemon never stores them.
+        """
+        from app.downloaders.swr import docker_auth
+
         name, tag = split_image(image)
+        headers = {}
+        auth = docker_auth(image)
+        if auth is not None:
+            raw = json.dumps(auth).encode()
+            headers["X-Registry-Auth"] = base64.urlsafe_b64encode(raw).decode()
         try:
             async with self._client.stream(
                 "POST",
                 "/images/create",
                 params={"fromImage": name, "tag": tag},
+                headers=headers,
                 timeout=httpx.Timeout(connect=5.0, read=600.0, write=30.0, pool=10.0),
             ) as resp:
                 if resp.status_code >= 400:
@@ -159,6 +172,9 @@ class DockerClient:
     async def update_container(self, ref: str, body: dict) -> None:
         await self._request("POST", f"/containers/{ref}/update", json=body)
 
+    async def tag_image(self, source: str, repo: str, tag: str) -> None:
+        await self._request("POST", f"/images/{source}/tag", params={"repo": repo, "tag": tag})
+
     async def remove_container(self, ref: str) -> None:
         try:
             await self._request("DELETE", f"/containers/{ref}", params={"force": "1"})
@@ -199,3 +215,23 @@ def demux_logs(raw: bytes) -> str:
     else:
         out += raw[i:]
     return out.decode("utf-8", "replace")
+
+
+async def pull_with_progress(client: DockerClient, image: str, report) -> None:
+    """Pull ``image`` and call ``report(done, total)`` with byte totals over all layers."""
+    layers: dict[str, tuple[int, int]] = {}
+    async for event in client.pull_image(image):
+        detail = event.get("progressDetail") or {}
+        layer = event.get("id")
+        if layer and detail.get("total"):
+            layers[layer] = (int(detail.get("current") or 0), int(detail["total"]))
+        elif layer and event.get("status") in (
+            "Download complete",
+            "Pull complete",
+            "Already exists",
+        ):
+            done = layers.get(layer)
+            layers[layer] = (done[1], done[1]) if done else (0, 0)
+        current = sum(c for c, _ in layers.values())
+        total = sum(t for _, t in layers.values())
+        await report(current, total or None)
