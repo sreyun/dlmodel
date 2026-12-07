@@ -2,8 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-%E2%89%A53.11-blue)](backend/pyproject.toml)
-[![Release](https://img.shields.io/badge/release-v0.4.6-green)](https://github.com/sreyun/dlmodel/tags)
-[![CI](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml/badge.svg)](https://github.com/sreyun/dlmodel/actions/workflows/docker-swr.yml)
+[![Release](https://img.shields.io/badge/release-v0.4.8-green)](https://github.com/sreyun/dlmodel/tags)
+[![CI](https://github.com/sreyun/dlmodel/actions/workflows/ci.yml/badge.svg)](https://github.com/sreyun/dlmodel/actions/workflows/ci.yml)
 [![Image](https://img.shields.io/badge/image-Huawei%20SWR-orange)](#デプロイとイメージ)
 
 [简体中文](README.md) · [English](README.en.md) · **日本語** · [Русский](README.ru.md)
@@ -34,7 +34,7 @@ Linux / macOS / Windows 対応。
 git clone https://github.com/sreyun/dlmodel.git
 cd dlmodel
 
-# 2. 設定（重要：強い ADMIN_TOKEN を設定）
+# 2. 設定（重要：.env で ADMIN_USERNAME と強い ADMIN_PASSWORD を設定）
 cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 python -c "import secrets; print(secrets.token_urlsafe(32))"   # 強いトークンを生成して .env に記載
 
@@ -42,13 +42,13 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"   # 強いトーク
 #    docker login swr.cn-east-3.myhuaweicloud.com を実行）
 docker compose up -d
 
-# 4. ブラウザで ADMIN_TOKEN を貼り付けてログイン
+# 4. ブラウザで ADMIN_USERNAME / ADMIN_PASSWORD でログイン
 #    http://<サーバーIP>:8080
 ```
 
 ログイン後、ダウンロードタスクを作成（ソース `auto`、ターゲット `vLLM`）。完了するとタスクカードに保存パスが表示され（モデルライブラリページでも確認可）、vLLM / Ollama でそのままロードできます。
 
-> ⚠️ **セキュリティ**：既定では `0.0.0.0:8080` にバインドされます。公開前に必ず `.env` で十分に長いランダムな `ADMIN_TOKEN` を設定してください（12 文字未満または弱いパスワードリストに該当するトークンは**起動を拒否**します）。リバースプロキシ / HTTPS 配下に置くことを推奨します。`ARIA2_RPC_SECRET` も一意な値に変更してください。
+> ⚠️ **セキュリティ**：既定では `0.0.0.0:8080` にバインドされます。公開前に必ず `.env` で強い `ADMIN_PASSWORD` を設定してください（8 文字未満・弱いパスワード・プレースホルダーの場合は**起動を拒否**します）。リバースプロキシ / HTTPS 配下に置くことを推奨します。`ARIA2_RPC_SECRET` も一意な値に変更してください。
 
 ## アーキテクチャ
 
@@ -79,11 +79,16 @@ FastAPI ルート ── /api/downloads* /api/settings /api/models /api/services
 
 | 変数 | 既定値 | 説明 |
 |------|--------|------|
-| `ADMIN_TOKEN` | `changeme` | UI / API の Bearer トークン。**必ず変更を**。12 文字未満 or 弱いパスワードは起動拒否 |
-| `MODEL_ROOT` | `/models` | モデル重みのルート（compose: `./data/models`） |
+| `ADMIN_USERNAME` | `admin` | Web ログインのユーザー名 |
+| `ADMIN_PASSWORD` | 空 | Web ログインのパスワード（**必須**、8 文字以上。弱い値・プレースホルダーは起動拒否。変更すると全セッション失効） |
+| `SESSION_TTL_HOURS` | `168` | ログインセッションの有効期間（時間） |
+| `ADMIN_TOKEN` | 空 | 任意：スクリプト / API 用の静的 Bearer トークン（12 文字以上）。`ADMIN_PASSWORD` 未設定時はログインパスワードを兼ねる（ユーザー `admin`） |
+| `MODEL_ROOT` | `/models` | モデル重みのルート（**コンテナ内パス**、通常は変更不要） |
+| `HOST_MODEL_ROOT` | `./data/models` | モデルを保存する**ホスト側ディレクトリ**（保存先を変えるならこちら） |
 | `DATA_DIR` | `/data` | SQLite `app.db` と設定（compose: `./data/app`） |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | HF ミラーのエンドポイント |
 | `HF_TOKEN` | 空 | gated モデル用（ミラー側でトークン透過が必要） |
+| `SWR_MIRROR` | `swr.cn-east-3.myhuaweicloud.com/sreyun` | 中国国内のモデルミラー `<レジストリ>/<名前空間>`。`auto` と Ollama は同期済みモデルをここから優先取得。`off` で無効 |
 | `MODELSCOPE_API_TOKEN` | 空 | ModelScope アクセストークン |
 | `ARIA2_RPC_URL` | `http://aria2:6800/jsonrpc` | aria2 制御面アドレス |
 | `ARIA2_RPC_SECRET` | `dlmodel` | aria2 サービスと一致させること。本番では必須変更 |
@@ -101,7 +106,7 @@ FastAPI ルート ── /api/downloads* /api/settings /api/models /api/services
 | `DLMODEL_IMAGE` | SWR `:latest` | 本番イメージ。ロールバック時は `:vX.Y.Z` に固定 |
 | `ARIA2_IMAGE` | SWR 加速版 `p3terx/aria2-pro` | aria2 イメージ（v0.4.1 から SWR 加速アドレスが既定、プロキシなしで取得可） |
 | `WEB_BIND` / `WEB_PORT` | `0.0.0.0` / `8080` | 本番 Web のバインドとポート |
-| `PUID` / `PGID` | `0` / `0` | aria2 の実行アイデンティティ。モデルボリュームの書き込み権限と一致させる必要あり |
+| `ARIA2_PUID` / `ARIA2_PGID` | `0` / `0` | aria2 の実行アイデンティティ。モデルボリュームの書き込み権限と一致させる必要あり |
 
 設定ページ（SQLite に保存）で指定した `HF_TOKEN` / `MODELSCOPE_API_TOKEN` は同名の環境変数より優先され、Web からのホット変更が可能です。
 
@@ -114,13 +119,13 @@ FastAPI ルート ── /api/downloads* /api/settings /api/models /api/services
 | `./data/app` | `/data`（`DATA_DIR`） | SQLite `app.db`、設定 |
 | `./data/aria2` | `/config` | aria2 の設定・セッション・トラッカーログ |
 
-ディスク配置：vLLM / HF は `{MODEL_ROOT}/hf/<org>/<repo>/`、Ollama は `{MODEL_ROOT}/ollama`（Ollama コンテナの `/root/.ollama` にマップ）。タスク記録は UI から削除してください（終了状態のクリーンは記録のみ削除し、ダウンロード済みファイルは消しません）。上記ディレクトリの直マネージメントも可能です。
+ディスク配置：vLLM / HF は `{MODEL_ROOT}/hf/<org>/<repo>/`、Ollama はホストの `{HOST_MODEL_ROOT}/ollama`（Ollama コンテナの `/root/.ollama` にマップ）。タスク記録は UI から削除してください（終了状態のクリーンは記録のみ削除し、ダウンロード済みファイルは消しません）。上記ディレクトリの直マネージメントも可能です。
 
 </details>
 
 ## API 概要
 
-`GET /api/health` を除く全エンドポイントに `Authorization: Bearer <ADMIN_TOKEN>` が必要です。
+`GET /api/health` と `POST /api/auth/login` を除く全エンドポイントに `Authorization: Bearer <トークン>`（ログインで得たセッショントークン、または `ADMIN_TOKEN`）が必要です。
 
 | メソッドとパス | 説明 |
 |----------------|------|
@@ -144,9 +149,34 @@ FastAPI ルート ── /api/downloads* /api/settings /api/models /api/services
 
 キュー同時数のホット調整：`PUT /api/settings` の `download_concurrency` 変更でキューが `resize`（1–8）即時反映されます。
 
+## モデルのデプロイ（ダウンロード → デプロイ → 提供）
+
+「部署」ページで、ダウンロード済みモデルをワンクリックで **OpenAI 互換 API** として公開できます。
+
+- **vLLM**：デプロイごとに専用 GPU コンテナを作成します。そのモデルのみを読み取り専用でマウントし、ポートは自動割り当て、API キーはデプロイごとに個別です。すべてのルート（`/health` と `/ping` を除く）で API キーが必要です（vLLM 標準のキーは `/v1/*` のみを保護するため、dlmodel が `--middleware` で認証を追加します）。Docker ソケットが必要なため、エディタで `.env` に `COMPOSE_PATH_SEPARATOR=:` と `COMPOSE_FILE=docker-compose.yml:docker-compose.deploy.yml` の 2 行を追加し（PowerShell の `>>` は UTF-16 で書き込むため不可）、`docker compose up -d` を実行してください。ホストには NVIDIA ドライバと NVIDIA Container Toolkit が必要です。
+- **Ollama**：共有の Ollama でモデルを常駐させ、Ollama の再起動後に自動で再ロードします。
+- **提供情報**：Base URL・モデル名・API キーに加え、curl / Python のサンプルを表示します。オンラインテスト、ログ表示、失敗原因のヒントも備えています。
+- **セキュリティ**：Docker ソケットは root 相当の権限です。強い `ADMIN_PASSWORD` を設定し、信頼できるネットワークでのみ有効にしてください。
+
+## 地域間同期（方式 A + B）
+
+dlmodel は docker-registry-mirrors の全種類（HF モデル・Ollama モデル・コンテナイメージ・GitHub Release ファイル）に対応します。国内ソースがすべて使えない場合は、海外の同期側へ自動で同期を依頼し、完了後にミラーからダウンロードします。
+
+- **方式 A**：GitHub Actions を利用します。`SYNC_BACKEND=github`、`SYNC_GITHUB_REPO`、`SYNC_GITHUB_TOKEN`（リポジトリのコラボレーター）を設定します。
+- **方式 B**：自前の海外同期ノードを使います。海外サーバーで `docker compose -f docker-compose.sync.yml up -d` を実行し（`SYNC_REGISTRY`・認証情報・`SYNC_API_TOKEN`）、国内側に `SYNC_BACKEND=node`・`SYNC_NODE_URL`・`SYNC_NODE_TOKEN` を設定します。
+- 生成物は docker-registry-mirrors とバイト単位で互換です。詳細は[中国語版](README.md)をご覧ください。
+
+## 社内ネットワークへの導入（プロキシ・プライベートミラー・接続チェック）
+
+- **プロキシ**：設定 → 「网络与代理」で HTTP プロキシを設定でき、保存するとすぐ反映されます。同期ノードがなくても、オリジンから直接ダウンロードできます。範囲は「全リクエスト」と「海外オリジンのみ」から選べます。
+- **プライベートミラー**：`SWR_MIRROR` に社内の Harbor などを指定します。認証は `SWR_MIRROR_USERNAME` / `SWR_MIRROR_PASSWORD`、自己署名証明書は `SWR_MIRROR_CA_FILE`、HTTP のレジストリは `http://` プレフィックスで指定します。
+- **DMZ カスケードゲートウェイ**：DMZ に同期ノード（`ROLE=sync`）を置き、社内 Harbor（`SYNC_REGISTRY`）に書き込みます。取得元は 上流ミラー（`SYNC_UPSTREAM_MIRROR`）→ 上流の同期 → オリジン の順に試します。DMZ がインターネットに出られない場合は `SYNC_ORIGIN=0` にします。
+- **オフラインパッケージ**（物理的に隔離された環境）：「离线包」ページで、ミラーの内容（4 種類すべて）を OCI レイアウトの `.tar` にエクスポートします。持ち込んだ先でインポートすると、SHA-256 を検証しながら社内 Harbor への push、またはローカル（モデルディレクトリ、Release ファイル、Ollama、`docker load`）への書き込みを行います。
+- **接続チェック**：ミラー、同期バックエンド、各オリジン、ローカルサービスへの到達性を一括で確認し、失敗の理由と許可すべきドメインを表示します。詳細は[中国語版](README.md)をご覧ください。
+
 ## デプロイとイメージ
 
-- **本番**：`docker compose up -d` —— 既定イメージ `swr.cn-east-3.myhuaweicloud.com/sreyun/dlmodel:latest`（aria2 イメージも SWR 加速）。`pull_policy: always` により毎回 `up` 時に取得。バージョン固定 / ロールバックは `.env` に `DLMODEL_IMAGE=…:vX.Y.Z`
+- **本番**：`docker compose up -d` —— 既定イメージ `swr.cn-east-3.myhuaweicloud.com/sreyun/dlmodel:latest`（aria2 イメージも SWR 加速）。`pull_policy: missing`（ローカルにあれば再取得しない）。アップグレードは `docker compose pull && docker compose up -d`。バージョン固定 / ロールバックは `.env` に `DLMODEL_IMAGE=…:vX.Y.Z`
 - **リリース CI**：`v*` タグの push で GitHub Actions「Build and push Huawei SWR」が起動し `:<tag>` と `:latest` を同時更新。Secrets `HW_ACCESS_KEY` / `HW_SECRET_KEY` が必要（任意 Variable `HW_SWR_NAMESPACE`、既定 `sreyun`）。事前に [SWR コンソール](https://console.huaweicloud.com/swr)（cn-east-3）で組織を作成してください。手動再実行：Actions → Run workflow
 
 ### 任意の推論サービス
@@ -159,13 +189,35 @@ docker compose --profile vllm up -d        # OpenAI 互換: http://127.0.0.1:800
 ```
 
 - `VLLM_MODEL` には**ダウンロード済みの具体リポジトリパス**（例 `/models/hf/Qwen/Qwen3-0.6B`）を指定。`/models/hf` ルートは不可。ダウンロード完了後に `.env` へ記述し `vllm` を recreate
-- vLLM は既定でイメージ `vllm/vllm-openai:latest` + `runtime: nvidia`。`HUGGING_FACE_HUB_TOKEN` は `HF_TOKEN` から透過
-- Ollama でプルしたモデルは `{MODEL_ROOT}/ollama`（コンテナ `/root/.ollama`）に保存され、ダウンロードページの Ollama ソースと共通
+- vLLM は既定でイメージ `vllm/vllm-openai:v0.11.2` + `runtime: nvidia`。`HUGGING_FACE_HUB_TOKEN` は `HF_TOKEN` から透過
+- Ollama でプルしたモデルはホストの `{HOST_MODEL_ROOT}/ollama`（コンテナ `/root/.ollama`）に保存され、ダウンロードページの Ollama ソースと共通
+
+## 前提条件とデプロイ関連の設定（v0.4.8）
+
+| 項目 | 内容 |
+|------|------|
+| Docker Engine / Compose | 20.10+ / v2.24.4+（`docker compose version` で確認） |
+| GPU（vLLM のみ） | NVIDIA ドライバ + NVIDIA Container Toolkit（`docker run --rm --gpus all nvidia/cuda:12.4.0-base-ubuntu22.04 nvidia-smi`） |
+| `VLLM_IMAGE` | 既定 `vllm/vllm-openai:v0.11.2`（検証済み）。中国国内は `swr.cn-east-3.myhuaweicloud.com/sreyun/docker.io/vllm/vllm-openai:v0.11.2` |
+| `DEPLOY_BIND` / `DEPLOY_PUBLIC_HOST` | デプロイポートの公開アドレス（既定 `0.0.0.0`）/ 提供情報に表示するホスト名 |
+| `DEPLOY_READY_TIMEOUT` | vLLM の起動待ち上限秒数（既定 1800） |
+| `DEPLOY_HOST_MODEL_ROOT` | 自コンテナを識別できない場合のみ：`HOST_MODEL_ROOT` のホスト絶対パス |
+| アップグレード | `pull_policy: missing` のため `docker compose pull && docker compose up -d` |
+
+> Docker が公開するポートは ufw / firewalld を経由しません。ローカルのみで使う場合は `WEB_BIND=127.0.0.1` / `DEPLOY_BIND=127.0.0.1` を設定してください。
+
+**主なトラブルと対処**（詳細は[中国語版](README.md#常见问题--故障排查) / [英語版](README.en.md#faq--troubleshooting)）
+- web が再起動を繰り返す：`docker compose logs web`。多くは `ADMIN_PASSWORD` が弱い・プレースホルダのまま。
+- `could not select device driver "nvidia"`：NVIDIA Container Toolkit を導入し `sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`。
+- 「Docker socket 未マウント」：`.env` の 2 行（`COMPOSE_PATH_SEPARATOR` / `COMPOSE_FILE`）を確認し `docker compose config | grep docker.sock`。
+- 呼び出し側から接続できない：`DEPLOY_PUBLIC_HOST`、ファイアウォール（8001 番以降）、`Authorization: Bearer <API キー>` を確認。
+- オフライン起動：`docker compose up -d --pull never`。
+- 一時停止後に aria2 の大きなファイルが最初から：`./data/aria2/script.conf` の `delete-on-removed` を `false` にして `docker compose restart aria2`。
 
 ## よくある質問 / トラブルシューティング
 
 **1. aria2 が利用できない / 単一ストリームしか出ない？**
-RPC 失敗時は自動的に単一ストリームの HTTP 続き取りへ降格します（タスクメッセージに「aria2 不可用」表示。タスクは失敗せずダウンロード続行）。多重接続が効かない原因はほぼ **ネットワーク** か **権限不足** のみ。既定の `PUID=0` / `PGID=0` は共有ボリュームの書き込み権限問題回避のためのもの。ホスト側ディレクトリが厳しすぎると aria2 は `.aria2` 制御ファイルやモデルボリュームへ書けません。コンテナユーザーに `./data/models` と `./data/aria2` の書き込み権限を与えてください。修復後はダウンロードを再実行し、「aria2 不可用」が消えれば復旧。`docker compose ps` / `docker compose logs aria2` でコンテナ状態も確認できます。
+RPC 失敗時は自動的に単一ストリームの HTTP 続き取りへ降格します（タスクメッセージに「aria2 不可用」表示。タスクは失敗せずダウンロード続行）。多重接続が効かない原因はほぼ **ネットワーク** か **権限不足** のみ。既定の `ARIA2_PUID=0` / `ARIA2_PGID=0` は共有ボリュームの書き込み権限問題回避のためのもの。ホスト側ディレクトリが厳しすぎると aria2 は `.aria2` 制御ファイルやモデルボリュームへ書けません。コンテナユーザーに `./data/models` と `./data/aria2` の書き込み権限を与えてください。修復後はダウンロードを再実行し、「aria2 不可用」が消えれば復旧。`docker compose ps` / `docker compose logs aria2` でコンテナ状態も確認できます。
 
 **2. HF モデルが 401 / 403（gated）？**
 設定ページか `.env` に `HF_TOKEN` を指定（HF 公式サイトで利用規約同意後に生成）。利用中のミラーがトークン透過に対応するか確認（hf-mirror.com は対応）。ModelScope 独占モデルは `auto` または明示的 `modelscope` ソースを推奨。

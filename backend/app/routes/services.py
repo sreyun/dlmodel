@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from app import demo
 from app.auth import require_admin
 from app.models_schema import DownloadCreate
 from app.routes.settings import effective_settings
@@ -16,12 +17,18 @@ class OllamaPullRequest(BaseModel):
 
 @router.get("/api/services/ollama/health")
 async def ollama_health_route(_: None = Depends(require_admin)) -> dict:
+    if demo.enabled():
+        return {"ok": True, "detail": "已连接（演示）"}
     settings = await effective_settings()
     return await ollama_health(settings["ollama_base_url"])
 
 
 @router.get("/api/services/ollama/models")
-async def ollama_models_route(_: None = Depends(require_admin)) -> list[dict]:
+async def ollama_models_route(
+    request: Request, _: None = Depends(require_admin)
+) -> list[dict]:
+    if demo.enabled():
+        return await request.app.state.deployments.ollama_models()
     settings = await effective_settings()
     try:
         return await ollama_list_models(settings["ollama_base_url"])
@@ -49,6 +56,8 @@ async def ollama_pull_route(
 
 @router.get("/api/services/vllm/health")
 async def vllm_health_route(_: None = Depends(require_admin)) -> dict:
+    if demo.enabled():
+        return {"ok": True, "detail": "已连接（演示）"}
     settings = await effective_settings()
     return await vllm_health(settings["vllm_base_url"])
 

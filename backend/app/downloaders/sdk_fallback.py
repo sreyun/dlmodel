@@ -76,6 +76,7 @@ async def _http_download_once(
     dest: Path,
     on_progress: ProgressCallback,
     headers: dict[str, str] | None = None,
+    verify=True,
 ) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     existing = dest.stat().st_size if dest.exists() and dest.is_file() else 0
@@ -89,6 +90,7 @@ async def _http_download_once(
         max_redirects=5,
         limits=_LIMITS,
         http2=False,
+        verify=verify,
     ) as client:
         async with client.stream("GET", url, headers=req_headers) as resp:
             if resp.status_code == 416 and existing > 0:
@@ -152,8 +154,12 @@ async def http_download(
     *,
     retries: int = 3,
     on_log: LogCallback | None = None,
+    verify=True,
 ) -> None:
-    """Download with Range resume; retry transient TLS/network failures."""
+    """Download with Range resume; retry transient TLS/network failures.
+
+    ``verify``: TLS verification (an ``ssl.SSLContext`` for a private CA).
+    """
     if discard_aria2_partial(dest) and on_log is not None:
         await on_log(f"{dest.name} 是 aria2 未完成的分片文件，HTTP 无法接续，改为从头下载")
     attempts = max(1, int(retries) + 1)
@@ -161,7 +167,7 @@ async def http_download(
     restarted = False
     while True:
         try:
-            await _http_download_once(url, dest, on_progress, headers=headers)
+            await _http_download_once(url, dest, on_progress, headers=headers, verify=verify)
             return
         except DownloadControl:
             # cancel / pause: propagate immediately, never retried.

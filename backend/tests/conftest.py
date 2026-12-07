@@ -4,6 +4,8 @@ import pytest
 
 # Allow short/test tokens used across the suite.
 os.environ.setdefault("ALLOW_INSECURE_ADMIN", "1")
+# Keep the suite offline: the domestic model mirror is opted back in per test.
+os.environ.setdefault("SWR_MIRROR", "off")
 
 
 @pytest.fixture(autouse=True)

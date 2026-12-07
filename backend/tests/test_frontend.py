@@ -16,11 +16,12 @@ def test_spa_index_served(monkeypatch, tmp_path):
         assert r.status_code == 200
         assert "text/html" in r.headers.get("content-type", "")
         body = r.text
-        assert "模型下载管理" in body
+        assert "模型下载与部署" in body
         assert 'id="app"' in body
         assert "#/download" in body
         assert "#/tasks" in body
         assert "#/library" in body
+        assert "#/deploy" in body
         assert "#/services" in body
         assert "#/settings" in body
         assert "下载" in body
@@ -58,10 +59,13 @@ def test_spa_assets_use_token_and_task_poll(monkeypatch, tmp_path):
         assert 'task.status === "queued"' in js.text
         assert "stillOn" in js.text
         assert "set-msg" in js.text
-        assert "login-token" in js.text
+        # 用户名密码登录：换取会话令牌后仍走 Bearer
+        assert "login-username" in js.text
+        assert "login-password" in js.text
+        assert "/api/auth/login" in js.text
         assert "task-list" in js.text
         assert "progress-fill" in js.text
-        assert "taskCard" in js.text
+        assert "taskParts" in js.text
         # 进度的真实度：分母未知时要说清楚，并不得再回退到写死的假宽度
         assert "总大小测算中" in js.text
         assert "总大小未知" in js.text

@@ -57,11 +57,13 @@ async def download_ollama(
     on_progress: ProgressCallback,
     on_log: LogCallback,
 ) -> None:
-    url = f"{base_url}/api/pull"
+    url = f"{base_url.rstrip('/')}/api/pull"  # "…:11434//api/pull" 404s
     await on_log(f"正在从 {url} 拉取 Ollama 模型 {name}")
 
     layers: dict[str, dict[str, int]] = {}
     sample = {"ts": 0.0, "done": 0}
+    saw_success = False
+    last_status = ""
 
     async def report() -> None:
         done = sum(item["completed"] for item in layers.values())
@@ -91,7 +93,11 @@ async def download_ollama(
                     continue
 
                 status = data.get("status", "")
-                await on_log(status)
+                # Ollama repeats the same status on every progress line; each log
+                # call is a DB write, so only record changes.
+                if status and status != last_status:
+                    last_status = status
+                    await on_log(status)
 
                 total = data.get("total")
                 completed = data.get("completed")
@@ -113,8 +119,13 @@ async def download_ollama(
                     for item in layers.values():
                         item["completed"] = item["total"]
                     await report()
+                    saw_success = True
                     break
                 if "error" in data:
                     raise RuntimeError(data["error"])
 
+    if not saw_success:
+        # The stream closed early (Ollama restarted, proxy timeout): reporting
+        # "completed" here would leave a model that is not actually there.
+        raise RuntimeError("Ollama 拉取中断：未收到完成确认，请重试")
     await on_log(f"Ollama 拉取完成：{name}")

@@ -21,7 +21,10 @@ from app.downloaders import (
     download_ollama,
     hf_repo_exists,
     ms_repo_exists,
+    release_file,
+    swr,
 )
+from app.downloaders import image as image_dl
 from app.downloaders.base import (
     DownloadCancelled,
     DownloadPaused,
@@ -39,11 +42,17 @@ from app.paths import (
 )
 from app.routes.settings import effective_settings
 from app.source_resolve import resolve_source
+from app.sync import jobs as sync_jobs
+from app.sync import refs as sync_refs
 
 logger = logging.getLogger(__name__)
 
 _TERMINAL = frozenset({"completed", "failed", "cancelled"})
 _SOURCE_ZH = {
+    "swr": "国内镜像（SWR）",
+    "mirror": "国内镜像",
+    "origin": "源站",
+    "relay": "海外中转",
     "huggingface": "Hugging Face",
     "modelscope": "ModelScope",
     "ollama": "Ollama",
@@ -74,15 +83,47 @@ class _GidTrackingAria2:
         self._gids.append(gid)
         return gid
 
+    async def tell_status(self, gid: str) -> dict:
+        status = await self._client.tell_status(gid)
+        # A finished gid needs no force-remove on pause/cancel/stop: keeping every
+        # gid of a 2,000-file repo made each pause send 2,000 sequential RPCs.
+        if status.get("status") in ("complete", "error", "removed"):
+            try:
+                self._gids.remove(gid)
+            except ValueError:
+                pass
+        return status
+
     def __getattr__(self, name):
         return getattr(self._client, name)
 
 
 def _validate_pair(source: str, target: str) -> None:
+    if target in ("image", "file"):
+        if source not in ("auto", "mirror", "origin"):
+            raise ValueError("镜像 / 文件仅支持「自动」「国内镜像」「源站」三种来源")
+        return
+    if source in ("mirror", "origin"):
+        raise ValueError("「国内镜像 / 源站」来源仅用于容器镜像与 Release 文件")
     if target == "ollama" and source not in ("auto", "ollama"):
         raise ValueError("Ollama 目标仅支持「自动」或「Ollama」下载源")
     if target == "vllm" and source == "ollama":
         raise ValueError("vLLM 目标不支持 Ollama 下载源，请改用 Hugging Face / ModelScope")
+
+
+def _ollama_message(model_root: str) -> str:
+    # Ollama stores models itself; MODEL_ROOT/ollama is only where the bundled
+    # compose profile mounts it. An external OLLAMA_BASE_URL keeps its own store.
+    return (
+        "Ollama 拉取；模型由 Ollama 服务自行保存"
+        f"（使用 compose --profile ollama 时位于 {ollama_root(model_root)}）"
+    )
+
+
+def _fmt_bytes(n: int) -> str:
+    from app.downloaders.progress import format_bytes
+
+    return format_bytes(n)
 
 
 class DownloadQueue:
@@ -94,6 +135,16 @@ class DownloadQueue:
         )
         self._pending: asyncio.Queue[str] = asyncio.Queue()
         self._workers: list[asyncio.Task] = []
+        self._worker_ids: dict[asyncio.Task, int] = {}
+        # Task ids a worker has claimed and not yet finished with (including its
+        # wind-down after a pause/cancel). A new run of the same id must wait for
+        # it: the old worker's finish CAS keys on status alone and would otherwise
+        # overwrite (and release the bookkeeping of) the new run.
+        self._live_runs: dict[str, int] = {}  # task_id -> claiming worker id
+        self.sync = None  # SyncService (set at startup): "fetch via overseas" relay
+        # Serialises "is there an active task for this model?" + insert, so two
+        # concurrent POSTs (a double click) cannot both pass the check.
+        self._enqueue_lock = asyncio.Lock()
         self._cancel_flags: dict[str, asyncio.Event] = {}
         self._pause_flags: dict[str, asyncio.Event] = {}
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
@@ -115,9 +166,7 @@ class DownloadQueue:
         self._started = True
         self._stopping = False
         settings = get_settings()
-        self._aria2 = Aria2Client(
-            settings.aria2_rpc_url, secret=settings.aria2_rpc_secret
-        )
+        self._aria2 = Aria2Client(settings.aria2_rpc_url, secret=settings.aria2_rpc_secret)
         for _ in range(self.concurrency):
             self._spawn_worker()
         recovered = await self._recover_pending_tasks()
@@ -151,19 +200,29 @@ class DownloadQueue:
             )
         return len(rows)
 
+    def _live_slots(self) -> set[int]:
+        return {self._worker_ids[w] for w in self._workers if not w.done()}
+
     def _spawn_worker(self) -> None:
-        # Slot index == current worker count so a down-then-up resize reuses ids
-        # instead of letting them grow past concurrency (which made new workers
-        # immediately hit the ``worker_id >= concurrency`` exit and die).
-        worker_id = len(self._workers)
-        self._workers.append(asyncio.create_task(self._worker(worker_id)))
+        # Take the lowest free slot below concurrency. Counting workers instead
+        # (len(...)) let a down-then-up resize keep a busy worker whose id is
+        # >= concurrency as "one of ours", which then exited after its download
+        # and left the queue running short until the next resize.
+        used = self._live_slots()
+        worker_id = next(i for i in range(len(used) + 1) if i not in used)
+        task = asyncio.create_task(self._worker(worker_id))
+        self._worker_ids[task] = worker_id
+        self._workers.append(task)
 
     async def resize(self, concurrency: int) -> None:
         concurrency = max(1, int(concurrency))
         previous = self.concurrency
         self.concurrency = concurrency
         self._workers = [w for w in self._workers if not w.done()]
-        while self._started and len(self._workers) < concurrency:
+        self._worker_ids = {w: self._worker_ids[w] for w in self._workers}
+        while self._started and (
+            sum(1 for i in self._live_slots() if i < concurrency) < concurrency
+        ):
             self._spawn_worker()
         if previous != concurrency:
             logger.info("download concurrency resized %s -> %s", previous, concurrency)
@@ -205,6 +264,7 @@ class DownloadQueue:
             if self._workers:
                 await asyncio.gather(*self._workers, return_exceptions=True)
             self._workers = []
+            self._worker_ids = {}
             self._cancel_flags.clear()
             self._pause_flags.clear()
             self._task_gids.clear()
@@ -223,25 +283,41 @@ class DownloadQueue:
             self._stopping = False
 
     async def enqueue(self, payload: DownloadCreate) -> str:
-        settings = get_settings()
         _validate_pair(payload.source, payload.target)
         if payload.target == "ollama":
             validate_ollama_ref(payload.name)
+        elif payload.target == "image":
+            ref = sync_refs.image(payload.name)
+            if ref.startswith(sync_refs.OLLAMA_HOST + "/"):
+                raise ValueError("这是 Ollama 模型：请选择「Ollama」类型下载")
+            payload = payload.model_copy(update={"name": ref})
+        elif payload.target == "file":
+            url, _, _, _ = sync_refs.file(payload.name)
+            payload = payload.model_copy(update={"name": url})
         else:
             parse_model_name(payload.name)
 
+        async with self._enqueue_lock:
+            return await self._enqueue_locked(payload)
+
+    async def _enqueue_locked(self, payload: DownloadCreate) -> str:
+        settings = get_settings()
         active = await find_active_task(payload.name, payload.target)
         if active is not None:
-            raise ValueError(
-                f"已有进行中的任务（{active['id'][:8]}…），请等待完成或取消后再试"
-            )
+            raise ValueError(f"已有进行中的任务（{active['id'][:8]}…），请等待完成或取消后再试")
         if payload.target == "vllm":
             dest_path = str(hf_model_dir(settings.model_root, payload.name))
             await self._ensure_dest_free(dest_path)
             message = "已加入队列，等待调度…"
+        elif payload.target == "file":
+            dest_path = str(release_file.local_path(settings.model_root, payload.name))
+            message = "已加入队列，等待调度…"
+        elif payload.target == "image":
+            dest_path = ""
+            message = "已加入队列：下载后导入本机 Docker"
         else:
             dest_path = ""
-            message = f"Ollama 拉取；模型保存在 {ollama_root(settings.model_root)}"
+            message = _ollama_message(settings.model_root)
 
         task_id = await insert_task(
             {
@@ -287,6 +363,9 @@ class DownloadQueue:
         if changed:
             await self._publish(task_id)
             logger.info("cancelled task id=%s", task_id[:8])
+            # The worker's own finish path finds the row already cancelled and
+            # skips notifying, so the "任务取消" push has to be sent from here.
+            await self._schedule_notify(task_id, "cancelled")
         if row is not None and row["status"] == "paused":
             # No worker will run this task's finish path, so release tracking here.
             self._release_task(task_id)
@@ -322,11 +401,14 @@ class DownloadQueue:
         return bool(dest_path) and self._dest_key(dest_path) in self._busy_dests
 
     def _release_dest(self, dest_key: str, task_id: str | None) -> None:
+        holder = self._dest_holders.get(dest_key)
+        if task_id is not None and holder is not None and holder != task_id:
+            # Another task re-claimed this dir after us (cancel → immediate
+            # re-create): our late finally must not drop *its* claim.
+            return
         self._busy_dests.discard(dest_key)
         self._detached_dests.discard(dest_key)
-        holder = self._dest_holders.get(dest_key)
-        if holder is not None and (task_id is None or holder == task_id):
-            self._dest_holders.pop(dest_key, None)
+        self._dest_holders.pop(dest_key, None)
 
     async def _ensure_dest_free(self, dest_path: str, task_id: str | None = None) -> None:
         """Gate a (re)queued download on the target dir being actually free.
@@ -357,6 +439,14 @@ class DownloadQueue:
                 await asyncio.sleep(0.1)  # our own worker is winding down
                 continue
             owner = await get_task(holder)
+            if holder in self._live_runs and (
+                owner is None or owner["status"] not in ("queued", "running")
+            ):
+                # Cancelled / deleted rows change status immediately, but their
+                # worker only stops at its next progress tick and may still flush
+                # a buffer into the dir: wait for it rather than share the files.
+                await asyncio.sleep(0.1)
+                continue
             if owner is None or owner["status"] not in ("queued", "running"):
                 self._release_dest(key, None)  # dead owner: stale residue
                 return
@@ -365,15 +455,28 @@ class DownloadQueue:
             return
         raise ValueError("目标目录仍有未结束的下载，请稍后再试")
 
+    async def _await_previous_run(self, task_id: str) -> None:
+        """Wait (≤ ~5s) for the worker of this task's previous run to wind down."""
+        for _ in range(50):
+            if task_id not in self._live_runs:
+                return
+            await asyncio.sleep(0.1)
+        raise ValueError("上一轮下载仍在收尾，请稍后再试")
+
+    async def _reject_active_sibling(self, row: dict) -> None:
+        """Retry/resume must not start a second download of a model that another
+        active task (e.g. one created after this one failed) already covers."""
+        active = await find_active_task(row["name"], row["target"])
+        if active is not None and active["id"] != row["id"]:
+            raise ValueError(f"已有同名进行中的任务（{active['id'][:8]}…），请等待其完成或先取消")
+
     async def pause(self, task_id: str) -> None:
         row = await get_task(task_id)
         if row is None:
             raise ValueError("下载任务不存在")
         status = row["status"]
         if status in _TERMINAL:
-            raise ValueError(
-                f"无法暂停处于「{_STATUS_ZH.get(status, status)}」状态的任务"
-            )
+            raise ValueError(f"无法暂停处于「{_STATUS_ZH.get(status, status)}」状态的任务")
         if status == "paused":
             return  # idempotent
         # Signal first, then CAS: a running worker keeps transferring until its next
@@ -402,19 +505,25 @@ class DownloadQueue:
             raise ValueError(
                 f"无法恢复处于「{_STATUS_ZH.get(row['status'], row['status'])}」状态的任务"
             )
+        await self._reject_active_sibling(row)
+        await self._await_previous_run(task_id)
         # Only a detached ModelScope thread (or another live task) blocks a
         # resume; the just-paused worker's own claim is awaited out here instead
         # of surfacing as a misleading 409.
         await self._ensure_dest_free(row.get("dest_path") or "", task_id)
         # CAS paused -> queued; progress_bytes is preserved so downloaders resume
-        # in place (aria2 continue / HTTP Range / SDK temp dirs).
-        changed = await update_task_if_in(
-            task_id,
-            ("paused",),
-            status="queued",
-            speed_bps=None,
-            message=_RESUME_MSG,
-        )
+        # in place (aria2 continue / HTTP Range / SDK temp dirs). Re-check the
+        # sibling under the create lock: the waits above can take seconds, during
+        # which a new task for the same model may have been created.
+        async with self._enqueue_lock:
+            await self._reject_active_sibling(row)
+            changed = await update_task_if_in(
+                task_id,
+                ("paused",),
+                status="queued",
+                speed_bps=None,
+                message=_RESUME_MSG,
+            )
         if not changed:
             raise ValueError("任务状态已变化，请刷新后重试")
         # Clear stale pause/cancel flags and gid bookkeeping before requeueing.
@@ -432,16 +541,20 @@ class DownloadQueue:
         message = "已重新加入队列…"
         if row["target"] == "ollama":
             settings = get_settings()
-            message = f"Ollama 拉取；模型保存在 {ollama_root(settings.model_root)}"
+            message = _ollama_message(settings.model_root)
+        await self._reject_active_sibling(row)
+        await self._await_previous_run(task_id)
         await self._ensure_dest_free(row.get("dest_path") or "", task_id)
-        claimed = await claim_task_for_retry(
-            task_id,
-            status="queued",
-            progress_bytes=0,
-            total_bytes=None,
-            speed_bps=None,
-            message=message,
-        )
+        async with self._enqueue_lock:  # see resume(): close the check/claim gap
+            await self._reject_active_sibling(row)
+            claimed = await claim_task_for_retry(
+                task_id,
+                status="queued",
+                progress_bytes=0,
+                total_bytes=None,
+                speed_bps=None,
+                message=message,
+            )
         if not claimed:
             return
         self._cancel_flags[task_id] = asyncio.Event()
@@ -479,7 +592,7 @@ class DownloadQueue:
             except asyncio.TimeoutError:
                 continue
             try:
-                await self._process(task_id)
+                await self._process(task_id, worker_id)
             except asyncio.CancelledError:
                 if self._stopping:
                     try:
@@ -519,18 +632,20 @@ class DownloadQueue:
                             message=self._cancel_message(),
                         )
                     else:
-                        logger.warning(
-                            "download failed id=%s err=%s", task_id[:8], exc
-                        )
+                        logger.warning("download failed id=%s err=%s", task_id[:8], exc)
                         await self._finish_if_active(
                             task_id, status="failed", message=f"下载失败：{exc}"
                         )
                 except Exception:
                     logger.exception("failure finish failed id=%s", task_id[:8])
             finally:
+                # Only the worker that claimed the run clears it: a stale duplicate
+                # entry that failed to claim must not unmark another worker's run.
+                if self._live_runs.get(task_id) == worker_id:
+                    self._live_runs.pop(task_id, None)
                 self._pending.task_done()
 
-    async def _process(self, task_id: str) -> None:
+    async def _process(self, task_id: str, worker_id: int = -1) -> None:
         row = await get_task(task_id)
         if row is None:
             return
@@ -550,11 +665,15 @@ class DownloadQueue:
             )
             return
 
-        claimed = await update_active_task(
-            task_id, status="running", message="正在准备下载…"
+        # queued -> running only: a stale duplicate _pending entry (left by a
+        # pause+resume or cancel+retry while the task was still queued) must not
+        # claim a row another worker is already running.
+        claimed = await update_task_if_in(
+            task_id, ("queued",), status="running", message="正在准备下载…"
         )
         if not claimed:
             return
+        self._live_runs[task_id] = worker_id
         row = await get_task(task_id)
         await self._publish(task_id)
         logger.info(
@@ -696,9 +815,7 @@ class DownloadQueue:
                 )
                 return
             logger.warning("download failed id=%s err=%s", task_id[:8], exc)
-            await self._finish_if_active(
-                task_id, status="failed", message=f"下载失败：{exc}"
-            )
+            await self._finish_if_active(task_id, status="failed", message=f"下载失败：{exc}")
             return
 
         if cancelled.is_set():
@@ -725,15 +842,31 @@ class DownloadQueue:
         paused = self._pause_flags.get(task["id"])
         settings = await effective_settings()
         model_root = get_settings().model_root
+        if task["target"] in ("image", "file"):
+            await self._run_artifact(task, settings, on_progress, on_log)
+            return
         ms_cache: dict[str, bool] = {}
         hf_cache: dict[str, bool] = {}
+        try:
+            mirror = swr.configured_mirror()
+        except ValueError as exc:
+            mirror = None
+            await on_log(f"⚠ {exc}；已跳过国内镜像")
+        swr_cache: dict[str, swr.HfSnapshot | None] = {}
+
+        async def swr_exists(name: str) -> bool:
+            if name not in swr_cache:
+                try:
+                    swr_cache[name] = await swr.hf_snapshot(name, task.get("revision"), mirror)
+                except Exception as exc:
+                    swr_cache[name] = None
+                    await on_log(f"国内镜像暂不可用（{exc}），使用其他下载源")
+            return swr_cache[name] is not None
 
         async def ms_exists(name: str) -> bool:
             if name not in ms_cache:
                 try:
-                    ms_cache[name] = await ms_repo_exists(
-                        name, settings["modelscope_api_token"]
-                    )
+                    ms_cache[name] = await ms_repo_exists(name, settings["modelscope_api_token"])
                 except Exception:
                     # Transient probe error: assume present so the download loop
                     # still attempts it and can fall back to another source.
@@ -756,7 +889,14 @@ class DownloadQueue:
             task["target"],
             ms_exists=ms_exists,
             hf_exists=hf_exists,
+            swr_exists=swr_exists if mirror is not None else None,
         )
+        if mirror is not None and task["source"] == "auto" and task["target"] != "ollama":
+            if "swr" not in sources:
+                await on_log(
+                    "国内镜像尚未同步该模型，使用其他下载源"
+                    f"（可在此申请同步，下次即可走国内加速：{swr.SYNC_MODEL_URL}）"
+                )
 
         found_any = False
         errors: list[str] = []
@@ -767,6 +907,16 @@ class DownloadQueue:
                 raise DownloadPaused()
             label = _SOURCE_ZH.get(source, source)
             try:
+                if source == "swr":
+                    snapshot = swr_cache.get(task["name"])
+                    if snapshot is None or mirror is None:
+                        errors.append(f"{label}：未同步")
+                        continue
+                    found_any = True
+                    await self._swr_hf_download(
+                        task, snapshot, mirror, settings, model_root, on_progress, on_log
+                    )
+                    return
                 if source == "huggingface":
                     if not await hf_exists(task["name"]):
                         errors.append(f"{label}：未找到模型")
@@ -818,6 +968,10 @@ class DownloadQueue:
                         # for resume/retry). False: no thread (or it finished):
                         # release immediately.
                         if still_writing:
+                            # Re-assert the claim too: an earlier attempt of a
+                            # retried download may already have released it.
+                            self._busy_dests.add(key)
+                            self._dest_holders.setdefault(key, tid)
                             self._detached_dests.add(key)
                         else:
                             self._release_dest(key, tid)
@@ -842,6 +996,10 @@ class DownloadQueue:
                     return
                 if source == "ollama":
                     found_any = True
+                    if await self._try_swr_ollama(
+                        task, mirror, settings, model_root, on_progress, on_log
+                    ):
+                        return
                     await download_ollama(
                         task["name"],
                         settings["ollama_base_url"],
@@ -868,10 +1026,221 @@ class DownloadQueue:
             raise DownloadCancelled()
         if paused is not None and paused.is_set():
             raise DownloadPaused()
+        if task["source"] == "auto" and await self._relay_ready():
+            # Every domestic source failed: fetch it via the overseas sync side.
+            try:
+                if await self._relay_model(task, mirror, settings, model_root, on_progress, on_log):
+                    return
+            except (DownloadCancelled, DownloadPaused, DownloadRemoved, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                errors.append(f"海外中转：{exc}")
+                found_any = True
         if not found_any:
             tried = "、".join(_SOURCE_ZH.get(s, s) for s in sources)
             raise RuntimeError(f"在尝试的源中未找到模型（已尝试：{tried}）")
         raise RuntimeError("；".join(errors) if errors else "下载失败")
+
+    async def _swr_hf_download(
+        self, task, snapshot, mirror, settings, model_root, on_progress, on_log
+    ) -> None:
+        dest = ensure_under_model_root(model_root, task["dest_path"])
+        self._check_dest_writable(dest)
+        dest_key = str(dest)
+        if dest_key in self._busy_dests:
+            raise RuntimeError("目标目录仍有未结束的下载，请稍后再试")
+        self._busy_dests.add(dest_key)
+        self._dest_holders[dest_key] = task["id"]
+        try:
+            await swr.download_swr_hf(
+                snapshot,
+                task["name"],
+                dest,
+                mirror=mirror,
+                aria2=self._aria2_for_task(task["id"]),
+                connections=settings["aria2_connections"],
+                on_progress=on_progress,
+                on_log=on_log,
+            )
+        finally:
+            self._release_dest(dest_key, task["id"])
+
+    # ---- cross-region relay -------------------------------------------------
+
+    async def _relay_ready(self) -> bool:
+        if self.sync is None or not get_settings().sync_auto:
+            return False
+        try:
+            return bool(self.sync.capabilities().get("ready"))
+        except Exception:
+            return False
+
+    async def _relay(self, task, kind: str, raw: str, on_progress, on_log) -> dict:
+        last = {"text": ""}
+
+        async def on_wait(job: dict) -> None:
+            total = job.get("total_bytes") or 0
+            done = job.get("progress_bytes") or 0
+            pct = (
+                f" {done * 100 // total}%（{_fmt_bytes(done)} / {_fmt_bytes(total)}）"
+                if total
+                else ""
+            )
+            via = {"github": "GitHub Actions", "node": "同步节点", "local": "本机同步"}.get(
+                job.get("backend"), "同步端"
+            )
+            text = f"海外同步中{pct} · {via}：{job.get('message') or '处理中'}"
+            if text != last["text"]:
+                last["text"] = text
+                await on_log(text)
+            await on_progress(0, None, None)  # observes pause / cancel
+
+        await on_log("国内源均不可用：已向海外同步端申请同步，完成后自动从国内镜像下载")
+        return await self.sync.relay(kind, raw, on_wait, origin=f"task:{task['id'][:8]}")
+
+    async def _relay_model(self, task, mirror, settings, model_root, on_progress, on_log) -> bool:
+        if task["target"] == "vllm":
+            raw = task["name"] + (f"@{task['revision']}" if task.get("revision") else "")
+            await self._relay(task, "hf", raw, on_progress, on_log)
+            fresh = swr.configured_mirror()
+            snapshot = await swr.hf_snapshot(task["name"], task.get("revision"), fresh)
+            if snapshot is None:
+                raise RuntimeError("同步完成但国内镜像中找不到该模型（检查 SWR_MIRROR）")
+            await self._swr_hf_download(
+                task, snapshot, fresh, settings, model_root, on_progress, on_log
+            )
+            return True
+        if task["target"] == "ollama" and ollama_root(model_root).is_dir():
+            await self._relay(task, "ollama", task["name"], on_progress, on_log)
+            return await self._try_swr_ollama(
+                task, swr.configured_mirror(), settings, model_root, on_progress, on_log
+            )
+        return False
+
+    async def _run_artifact(self, task, settings, on_progress, on_log) -> None:
+        """Container images and release files: mirror → overseas relay → origin."""
+        kind = task["target"]
+        target = sync_refs.target(kind, task["name"])
+        source = task["source"]
+        errors: list[str] = []
+        if source in ("auto", "mirror"):
+            available = await self._artifact_in_mirror(target)
+            if available is None and source == "auto" and await self._relay_ready():
+                try:
+                    await self._relay(task, kind, task["name"], on_progress, on_log)
+                    available = await self._artifact_in_mirror(target)
+                except (DownloadCancelled, DownloadPaused, DownloadRemoved, asyncio.CancelledError):
+                    raise
+                except Exception as exc:
+                    errors.append(f"海外中转：{exc}")
+            if available is not None:
+                await self._artifact_from_mirror(
+                    task, target, available, settings, on_progress, on_log
+                )
+                return
+            errors.append("国内镜像：尚未同步")
+        if source in ("auto", "origin"):
+            try:
+                await self._artifact_from_origin(task, target, on_progress, on_log)
+                return
+            except (DownloadCancelled, DownloadPaused, DownloadRemoved, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                errors.append(f"源站：{exc}")
+        raise RuntimeError("；".join(errors) or "下载失败")
+
+    async def _artifact_in_mirror(self, target):
+        if target.kind == "file":
+            return await release_file.mirror_artifact(target)
+        return target if await sync_jobs.mirror_has(target) else None
+
+    async def _artifact_from_mirror(self, task, target, available, settings, on_progress, on_log):
+        if target.kind == "file":
+            digest, size = available
+            await release_file.download_from_mirror(
+                target,
+                Path(task["dest_path"]),
+                digest,
+                size,
+                aria2=self._aria2_for_task(task["id"]),
+                connections=settings["aria2_connections"],
+                retries=max(0, int(get_settings().download_retries)),
+                on_progress=on_progress,
+                on_log=on_log,
+            )
+            await on_log(f"文件已保存：{task['dest_path']}（来源：国内镜像）")
+            return
+        client = await image_dl.docker_client_or_hint()
+        try:
+            ref = image_dl.mirror_image(target)
+            await on_log(f"从国内镜像拉取 {ref}")
+            await image_dl.pull_image(client, ref, target, on_progress)
+            await image_dl.log_done(on_log, target, "国内镜像")
+        finally:
+            await client.aclose()
+
+    async def _artifact_from_origin(self, task, target, on_progress, on_log):
+        if target.kind == "file":
+            from app.downloaders.sdk_fallback import http_download
+
+            await on_log(f"从 GitHub 直接下载 {target.ref}")
+            await http_download(
+                target.ref,
+                Path(task["dest_path"]),
+                on_progress=on_progress,
+                retries=max(0, int(get_settings().download_retries)),
+                on_log=on_log,
+            )
+            await on_log(f"文件已保存：{task['dest_path']}（来源：GitHub）")
+            return
+        client = await image_dl.docker_client_or_hint()
+        try:
+            await on_log(f"从源站拉取 {target.ref}（经本机 Docker 的 registry-mirrors 配置）")
+            await image_dl.pull_image(client, target.ref, None, on_progress)
+            await image_dl.log_done(on_log, target, "源站")
+        finally:
+            await client.aclose()
+
+    async def _try_swr_ollama(
+        self, task, mirror, settings, model_root, on_progress, on_log
+    ) -> bool:
+        """Ollama model from the domestic mirror, written into the bundled store.
+
+        Only attempted when ``MODEL_ROOT/ollama`` exists, i.e. the compose
+        ``ollama`` profile shares its model directory with this container. Any
+        failure falls back to Ollama's own (slow, overseas) pull.
+        """
+        store = ollama_root(model_root)
+        if mirror is None or not store.is_dir():
+            return False
+        try:
+            snapshot = await swr.ollama_snapshot(task["name"], mirror)
+        except Exception as exc:
+            await on_log(f"国内镜像暂不可用（{exc}），使用 Ollama 拉取")
+            return False
+        if snapshot is None:
+            await on_log(
+                "国内镜像尚未同步该 Ollama 模型，使用 Ollama 拉取"
+                f"（可在此申请同步：{swr.SYNC_IMAGE_URL}）"
+            )
+            return False
+        try:
+            return await swr.download_swr_ollama(
+                snapshot,
+                task["name"],
+                store / "models",
+                mirror=mirror,
+                base_url=settings["ollama_base_url"],
+                aria2=self._aria2_for_task(task["id"]),
+                connections=settings["aria2_connections"],
+                on_progress=on_progress,
+                on_log=on_log,
+            )
+        except (DownloadCancelled, DownloadPaused, DownloadRemoved, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            await on_log(f"国内镜像下载失败：{exc}；改用 Ollama 拉取")
+            return False
 
     def _check_dest_writable(self, dest: Path) -> None:
         """Fail fast (with a path hint) on a full or non-writable target dir."""
@@ -913,6 +1282,10 @@ class DownloadQueue:
         task.add_done_callback(_done)
 
     async def _maybe_notify(self, task_id: str, event: str) -> None:
+        from app import demo
+
+        if demo.enabled():
+            return  # a public demo must never post to webhooks visitors typed in
         try:
             row = await get_task(task_id)
             if row is None:

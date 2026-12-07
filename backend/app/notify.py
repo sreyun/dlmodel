@@ -211,8 +211,14 @@ _PAYLOADS = {
 
 async def _post_webhook(url: str, payload: dict[str, Any]) -> None:
     async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False) as client:
-        resp = await client.post(url, json=payload)
-        resp.raise_for_status()
+        # httpx error messages embed the full URL, and a robot webhook URL *is* its
+        # secret (access_token= / key=): never let one reach logs or API responses.
+        try:
+            resp = await client.post(url, json=payload)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"请求失败（{type(exc).__name__}）") from None
+        if not resp.is_success:  # 3xx too: redirects are not followed = not delivered
+            raise RuntimeError(f"HTTP {resp.status_code}")
         # Platform-specific soft errors often still return HTTP 200.
         try:
             data = resp.json()

@@ -90,6 +90,61 @@ async def init_db(db_path: str) -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at DESC)"
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS deployments (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                model TEXT NOT NULL,
+                served_name TEXT NOT NULL,
+                port INTEGER,
+                config TEXT NOT NULL DEFAULT '{}',
+                api_key TEXT NOT NULL DEFAULT '',
+                container_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                message TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_jobs (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                ref TEXT NOT NULL,
+                target TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                remote_id TEXT NOT NULL DEFAULT '',
+                remote_url TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                progress_bytes INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER,
+                message TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT 'ui',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bundle_jobs (
+                id TEXT PRIMARY KEY,
+                direction TEXT NOT NULL,
+                file TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress_bytes INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER,
+                message TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         await db.commit()
 
 

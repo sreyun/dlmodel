@@ -1,0 +1,60 @@
+# Overseas sync node (scheme B): pulls from the origins (Docker Hub, GHCR,
+# Hugging Face, Ollama, GitHub Releases) and pushes into your mirror registry,
+# which domestic dlmodel edges read. Run it OUTSIDE mainland China.
+#
+#   cp .env.example .env    # then set the "sync node" block (SYNC_REGISTRY, credentials,
+#                           # SYNC_API_TOKEN, ADMIN_PASSWORD)
+#   docker compose -f docker-compose.sync.yml up -d
+#   curl -fsS http://127.0.0.1:8090/api/health
+#
+# Edges then set: SYNC_BACKEND=node, SYNC_NODE_URL=https://<this host>, SYNC_NODE_TOKEN=<SYNC_API_TOKEN>.
+# Put it behind HTTPS (reverse proxy) before exposing it; the API token travels in a header.
+#
+# DMZ cascade gateway: the same node in a customer's DMZ, writing into the intranet
+# Harbor (SYNC_REGISTRY) and filling it from SYNC_UPSTREAM_MIRROR (e.g. the public SWR),
+# then the upstream's sync (SYNC_BACKEND here), then the origins. Intranet edges set
+# SWR_MIRROR=<the Harbor> and SYNC_NODE_URL=<this gateway>. See README「内网部署」.
+#
+# Disk: HF files without a published sha256 and Release files are spooled to the
+# container's temp dir one at a time, so free space ≥ the largest single file.
+
+name: dlmodel-sync
+
+services:
+  sync:
+    image: ${DLMODEL_IMAGE:-swr.cn-east-3.myhuaweicloud.com/sreyun/dlmodel:latest}
+    pull_policy: missing
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ROLE: sync
+      DATA_DIR: /data
+      MODEL_ROOT: /models
+      SYNC_REGISTRY: ${SYNC_REGISTRY:?set SYNC_REGISTRY=<registry>/<namespace> in .env}
+      SYNC_CONCURRENCY: ${SYNC_CONCURRENCY:-1}
+    ports:
+      # Local only by default: publish through a TLS reverse proxy.
+      - "${SYNC_BIND:-127.0.0.1}:${SYNC_PORT:-8090}:8080"
+    volumes:
+      - ${HOST_SYNC_DATA_DIR:-./data/sync}:/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
